@@ -1,0 +1,580 @@
+#include "doc/document.hpp"
+#include "doc/html_document.hpp"
+#include "doc/markdown_document.hpp"
+#include "hal/bluetooth.hpp"
+#include "hal/gesture.hpp"
+#include "hal/mock/mock_hal.hpp"
+#include "layout/hyphenator.hpp"
+#include "layout/paginator.hpp"
+#include "library/database.hpp"
+#include "net/opds_client.hpp"
+#include "render/canvas.hpp"
+#include "render/font_manager.hpp"
+#include "ui/app.hpp"
+
+#include <zlib.h>
+
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+int g_passed = 0;
+int g_failed = 0;
+
+void check(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::cerr << "[FAIL] line " << line << ": " << expr << "\n";
+        ++g_failed;
+    }
+}
+
+#define CHECK(expr) check((expr), #expr, __LINE__)
+
+void run_test(const char* name, void (*fn)()) {
+    int before = g_failed;
+    fn();
+    if (g_failed == before) {
+        ++g_passed;
+        std::cout << "[PASS] " << name << "\n";
+    } else {
+        std::cout << "[FAIL] " << name << "\n";
+    }
+}
+
+void write_le16(std::string& s, uint16_t v) {
+    s.push_back(static_cast<char>(v & 0xFFu));
+    s.push_back(static_cast<char>((v >> 8) & 0xFFu));
+}
+
+void write_le32(std::string& s, uint32_t v) {
+    s.push_back(static_cast<char>(v & 0xFFu));
+    s.push_back(static_cast<char>((v >> 8) & 0xFFu));
+    s.push_back(static_cast<char>((v >> 16) & 0xFFu));
+    s.push_back(static_cast<char>((v >> 24) & 0xFFu));
+}
+
+// Build a valid minimal ZIP archive (Stored method) for synthetic EPUB testing.
+std::string build_zip(const std::vector<std::pair<std::string, std::string>>& files) {
+    std::string out;
+    std::string cd;
+
+    for (const auto& [name, content] : files) {
+        uint32_t local_off = static_cast<uint32_t>(out.size());
+        uint32_t sz = static_cast<uint32_t>(content.size());
+
+        // Local file header
+        write_le32(out, 0x04034b50u);
+        write_le16(out, 20);
+        write_le16(out, 0);
+        write_le16(out, 0);  // Stored
+        write_le16(out, 0);
+        write_le16(out, 0);
+        write_le32(out, 0);  // crc32 omitted (not checked by ZipReader)
+        write_le32(out, sz);
+        write_le32(out, sz);
+        write_le16(out, static_cast<uint16_t>(name.size()));
+        write_le16(out, 0);
+        out += name;
+        out += content;
+
+        // Central directory header
+        write_le32(cd, 0x02014b50u);
+        write_le16(cd, 20);
+        write_le16(cd, 20);
+        write_le16(cd, 0);
+        write_le16(cd, 0);
+        write_le16(cd, 0);
+        write_le16(cd, 0);
+        write_le32(cd, 0);
+        write_le32(cd, sz);
+        write_le32(cd, sz);
+        write_le16(cd, static_cast<uint16_t>(name.size()));
+        write_le16(cd, 0);
+        write_le16(cd, 0);
+        write_le16(cd, 0);
+        write_le16(cd, 0);
+        write_le32(cd, 0);
+        write_le32(cd, local_off);
+        cd += name;
+    }
+
+    uint32_t cd_off = static_cast<uint32_t>(out.size());
+    uint32_t cd_sz = static_cast<uint32_t>(cd.size());
+    out += cd;
+
+    // EOCD
+    write_le32(out, 0x06054b50u);
+    write_le16(out, 0);
+    write_le16(out, 0);
+    write_le16(out, static_cast<uint16_t>(files.size()));
+    write_le16(out, static_cast<uint16_t>(files.size()));
+    write_le32(out, cd_sz);
+    write_le32(out, cd_off);
+    write_le16(out, 0);
+    return out;
+}
+
+std::string build_sample_pdf() {
+    std::string stream_body =
+        "BT /F1 12 Tf 72 720 Td (Hello Tome PDF reader test line one.) Tj T* "
+        "(Second line of compressed FlateDecode content.) Tj ET";
+
+    uLongf comp_len = compressBound(static_cast<uLong>(stream_body.size()));
+    std::string comp(comp_len, '\0');
+    int zrc = compress(reinterpret_cast<Bytef*>(comp.data()), &comp_len,
+                       reinterpret_cast<const Bytef*>(stream_body.data()),
+                       static_cast<uLong>(stream_body.size()));
+    CHECK(zrc == Z_OK);
+    comp.resize(comp_len);
+
+    std::ostringstream oss;
+    oss << "%PDF-1.4\n"
+        << "1 0 obj << /Title (Sample PDF Book) /Author (Test Author) >> endobj\n"
+        << "2 0 obj << /Length " << comp.size() << " /Filter /FlateDecode >>\n"
+        << "stream\n" << comp << "\nendstream\nendobj\n"
+        << "%%EOF\n";
+    return oss.str();
+}
+
+fs::path make_temp_dir(const std::string& suffix) {
+    fs::path p = fs::temp_directory_path() / ("tome_test_" + suffix);
+    std::error_code ec;
+    fs::remove_all(p, ec);
+    fs::create_directories(p, ec);
+    return p;
+}
+
+void test_document_formats() {
+    fs::path dir = make_temp_dir("docs");
+
+    // 1. EPUB
+    std::string container = R"(<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>)";
+    std::string opf = R"(<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Test EPUB Novel</dc:title>
+    <dc:creator>Ada Lovelace</dc:creator>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>)";
+    std::string ch1 = R"(<html><head><title>Chapter One</title></head><body>
+<h1>Chapter One</h1>
+<p>It was a <strong>bright</strong> and <em>crisp</em> morning on the E Ink panel.</p>
+<pre>int main() { return 0; }</pre>
+</body></html>)";
+    std::string epub_bytes = build_zip({
+        {"mimetype", "application/epub+zip"},
+        {"META-INF/container.xml", container},
+        {"OEBPS/content.opf", opf},
+        {"OEBPS/ch1.xhtml", ch1},
+    });
+    fs::path epub_path = dir / "novel.epub";
+    {
+        std::ofstream out(epub_path, std::ios::binary);
+        out.write(epub_bytes.data(), static_cast<std::streamsize>(epub_bytes.size()));
+    }
+    auto epub = tome::doc::open_document(epub_path.string());
+    CHECK(epub != nullptr);
+    CHECK(epub->metadata().title == "Test EPUB Novel");
+    CHECK(epub->metadata().author == "Ada Lovelace");
+    CHECK(epub->chapter_count() == 1);
+    CHECK(epub->chapter(0).blocks.size() >= 3);
+
+    // 2. HTML
+    fs::path html_path = dir / "article.html";
+    {
+        std::ofstream out(html_path);
+        out << "<html><head><title>HTML Guide</title><style>body{color:red}</style></head>"
+            << "<body><h2>Intro</h2><p>Paragraph text with <code>inline()</code>.</p></body></html>";
+    }
+    auto html = tome::doc::open_document(html_path.string());
+    CHECK(html != nullptr);
+    CHECK(html->metadata().title == "HTML Guide");
+    CHECK(html->chapter(0).blocks.size() == 2);
+
+    // 3. Markdown
+    fs::path md_path = dir / "notes.md";
+    {
+        std::ofstream out(md_path);
+        out << "# Markdown Spec\n\nSome **bold** and *italic* text.\n\n```cpp\nint x = 42;\n```\n";
+    }
+    auto md = tome::doc::open_document(md_path.string());
+    CHECK(md != nullptr);
+    CHECK(md->metadata().title == "Markdown Spec");
+    bool saw_code = false;
+    for (const auto& b : md->chapter(0).blocks) {
+        if (b.type == tome::doc::BlockType::CodeBlock) saw_code = true;
+    }
+    CHECK(saw_code);
+
+    // 4. Plain Text
+    fs::path txt_path = dir / "essay.txt";
+    {
+        std::ofstream out(txt_path);
+        out << "First paragraph line one.\nFirst paragraph line two.\n\nSecond paragraph.\n";
+    }
+    auto txt = tome::doc::open_document(txt_path.string());
+    CHECK(txt != nullptr);
+    CHECK(txt->chapter(0).blocks.size() == 2);
+
+    // 5. PDF (FlateDecode stream)
+    fs::path pdf_path = dir / "sample.pdf";
+    {
+        std::string pdf = build_sample_pdf();
+        std::ofstream out(pdf_path, std::ios::binary);
+        out.write(pdf.data(), static_cast<std::streamsize>(pdf.size()));
+    }
+    auto pdf = tome::doc::open_document(pdf_path.string());
+    CHECK(pdf != nullptr);
+    CHECK(pdf->metadata().title == "Sample PDF Book");
+    CHECK(pdf->chapter_count() >= 1);
+    CHECK(!pdf->chapter(0).blocks.empty());
+
+    fs::remove_all(dir);
+}
+
+void test_typography_hyphenation_and_pagination() {
+    tome::render::FontManager fonts;
+    CHECK(fonts.init());
+
+    // Dynamic font sizing & shaping (Serif + Sans + Mono embedded fonts).
+    float w_small = fonts.measure_text("Typography", tome::render::FontFamily::Serif,
+                                       tome::render::FontStyle::Regular, 24);
+    float w_large = fonts.measure_text("Typography", tome::render::FontFamily::Serif,
+                                       tome::render::FontStyle::Regular, 48);
+    float w_mono = fonts.measure_text("iiii", tome::render::FontFamily::Mono,
+                                      tome::render::FontStyle::Regular, 24);
+    float w_mono_m = fonts.measure_text("mmmm", tome::render::FontFamily::Mono,
+                                        tome::render::FontStyle::Regular, 24);
+    CHECK(w_large > w_small * 1.8f);
+    CHECK(std::fabs(w_mono - w_mono_m) < 0.5f);  // Monospace invariant!
+
+    // Liang hyphenation
+    tome::layout::Hyphenator hyph;
+    auto pts = hyph.break_points("internationalization");
+    CHECK(!pts.empty());
+    CHECK(hyph.break_points("book").empty());
+
+    // Knuth-Plass line wrapping & dynamic page count scaling.
+    tome::doc::Chapter ch;
+    ch.title = "Typography Test";
+    std::string long_para;
+    for (int i = 0; i < 45; ++i) {
+        long_para += "Extraordinary internationalization and typography algorithms produce balanced paragraphs on crisp electronic paper displays. ";
+    }
+    tome::doc::Block blk;
+    blk.type = tome::doc::BlockType::Paragraph;
+    blk.spans.push_back({long_para, {}});
+    ch.blocks.push_back(blk);
+
+    tome::layout::Paginator pag(fonts);
+    tome::layout::LayoutConfig cfg12;
+    cfg12.viewport_w = 800;
+    cfg12.viewport_h = 1000;
+    cfg12.margin_x = 60;
+    cfg12.font_size_pt = 10.0f;
+    cfg12.dpi = 200;
+
+    tome::layout::LayoutConfig cfg20 = cfg12;
+    cfg20.font_size_pt = 20.0f;
+
+    auto lay12 = pag.layout_chapter(ch, cfg12);
+    auto lay20 = pag.layout_chapter(ch, cfg20);
+    CHECK(!lay12.pages.empty());
+    CHECK(lay20.pages.size() > lay12.pages.size());
+
+    // All placed spans must stay within the viewport right margin (+ small hyphen slack).
+    for (const auto& line : lay12.pages[0].lines) {
+        for (const auto& sp : line.spans) {
+            CHECK(sp.x + sp.width <= cfg12.viewport_w - cfg12.margin_x + 12.0f);
+        }
+    }
+
+    // Serialization round-trip for SQLite pagination cache.
+    auto blob = lay12.serialize_index();
+    std::vector<uint32_t> out_starts;
+    std::size_t out_total = 0;
+    CHECK(tome::layout::ChapterLayout::deserialize_index(blob, out_starts, out_total));
+    CHECK(out_starts == lay12.page_line_starts);
+    CHECK(out_total == lay12.total_lines);
+
+    // Glyph cache hits when rendering a page.
+    tome::hal::mock::MockDisplay disp(cfg12.viewport_w, cfg12.viewport_h, cfg12.dpi);
+    tome::render::Canvas canvas(disp.framebuffer(), disp.width(), disp.height());
+    pag.render_page(lay12.pages[0], canvas, fonts, cfg12, ch.title, 0, lay12.pages.size());
+    CHECK(fonts.cache_hits() > 0);
+    CHECK(fonts.cache_bytes_used() <= 4u * 1024u * 1024u);
+}
+
+void test_hotspots_touch_lock_display_and_frontlight() {
+    fs::path dir = make_temp_dir("hal");
+    fs::path book_path = dir / "story.txt";
+    {
+        std::ofstream out(book_path);
+        for (int i = 0; i < 40; ++i) {
+            out << "Page " << i
+                << ": The quick brown fox jumps over the lazy dog across the Kaleido E Ink screen repeatedly.\n\n";
+        }
+    }
+
+    tome::hal::mock::MockDisplay disp(600, 800, 200);
+    tome::hal::mock::MockInput input;
+    tome::hal::mock::MockFrontlight light;
+    tome::hal::mock::MockPowerWifi wifi(30);
+    tome::hal::mock::MockBluetooth bt;
+
+    tome::ui::AppConfig cfg;
+    cfg.library_dir = dir.string();
+    cfg.data_dir = (dir / "data").string();
+    cfg.initial_book = book_path.string();
+    cfg.full_refresh_interval = 4;
+
+    tome::ui::App app(disp, input, light, wifi, bt, cfg);
+    CHECK(app.init());
+    CHECK(app.current_view() == tome::ui::AppView::Reader);
+    CHECK(wifi.wifi_state() == tome::hal::WifiState::Off);  // Off by default!
+
+    app.set_font_size(18.0f);
+    CHECK(app.chapter_page_count() >= 3);
+    app.render();
+
+    // Right tap turns forward; swipe right turns back.
+    input.push_tap(520, 400, 100);
+    tome::hal::InputEvent ev;
+    while (input.poll_event(ev, 0)) app.handle_event(ev);
+    CHECK(app.current_page() == 1);
+
+    input.push_swipe(120, 400, 420, 400, 300);
+    while (input.poll_event(ev, 0)) app.handle_event(ev);
+    CHECK(app.current_page() == 0);
+
+    // Top-Left corner: toggle Dark Mode & verify presented pixel inversion.
+    uint32_t before_px = disp.presented_pixel(1, 1);
+    input.push_tap(30, 30, 500);
+    while (input.poll_event(ev, 0)) app.handle_event(ev);
+    CHECK(disp.dark_mode() == true);
+    uint32_t after_px = disp.presented_pixel(1, 1);
+    CHECK(after_px != before_px);
+
+    // Bottom-Right: Brightness +, Bottom-Left: Brightness -.
+    int b0 = light.brightness();
+    input.push_tap(570, 770, 700);
+    while (input.poll_event(ev, 0)) app.handle_event(ev);
+    CHECK(light.brightness() == std::min(100, b0 + 10));
+
+    input.push_tap(30, 770, 900);
+    while (input.poll_event(ev, 0)) app.handle_event(ev);
+    CHECK(light.brightness() == b0);
+
+    // Frontlight warmth + perceptual PWM curve monotonicity.
+    light.set_warmth(0);
+    int pwm0 = light.warmth_pwm(255);
+    light.set_warmth(50);
+    int pwm50 = light.warmth_pwm(255);
+    light.set_warmth(100);
+    int pwm100 = light.warmth_pwm(255);
+    CHECK(pwm0 == 0 && pwm50 > 0 && pwm50 < pwm100 && pwm100 == 255);
+
+    // Top-Right corner: Touch Lock ON.
+    input.push_tap(570, 30, 1100);
+    while (input.poll_event(ev, 0)) app.handle_event(ev);
+    CHECK(app.is_touch_locked() == true);
+
+    // Standard touch tap MUST be ignored while locked.
+    input.push_tap(520, 400, 1300);
+    while (input.poll_event(ev, 0)) app.handle_event(ev);
+    CHECK(app.current_page() == 0);
+
+    // Physical page-turn button MUST still work while locked!
+    input.push_key(tome::hal::KeyCode::PageNext, false);
+    while (input.poll_event(ev, 0)) app.handle_event(ev);
+    CHECK(app.current_page() == 1);
+
+    // Bluetooth 8BitDo Micro HID key MUST still work while locked!
+    input.push_key(tome::hal::BluetoothHAL::map_8bitdo_keycode(106), true, 106);  // KEY_RIGHT
+    while (input.poll_event(ev, 0)) app.handle_event(ev);
+    CHECK(app.current_page() == 2);
+
+    input.push_key(tome::hal::BluetoothHAL::map_8bitdo_keycode(105), true, 105);  // KEY_LEFT
+    while (input.poll_event(ev, 0)) app.handle_event(ev);
+    CHECK(app.current_page() == 1);
+
+    // Long-press (>= 600ms) on Top-Right corner unlocks touch.
+    input.push_tap(570, 30, 2000, 700);
+    while (input.poll_event(ev, 0)) app.handle_event(ev);
+    CHECK(app.is_touch_locked() == false);
+
+    // Verify automatic full ghosting-cleanup refresh cadence.
+    CHECK(disp.refresh_stats().full_refreshes >= 1);
+    CHECK(disp.refresh_stats().partial_refreshes >= 1);
+
+    fs::remove_all(dir);
+}
+
+void test_sqlite_wifi_usbms_bluetooth() {
+    fs::path dir = make_temp_dir("sys");
+    fs::create_directories(dir / ".adds" / "koreader");
+    fs::create_directories(dir / "Books");
+    {
+        std::ofstream(dir / ".adds" / "koreader" / "hidden.epub") << "skip";
+        std::ofstream(dir / "Books" / "visible.epub") << "book";
+    }
+
+    std::string db_path = (dir / "tome.db").string();
+    {
+        tome::library::Database db;
+        CHECK(db.open(db_path));
+        int found = db.scan_library_dir(dir.string());
+        CHECK(found == 1);  // Skipped .adds/koreader!
+
+        auto books = db.list_books();
+        CHECK(books.size() == 1);
+        tome::library::ReadingState st;
+        st.book_id = books[0].id;
+        st.chapter_idx = 2;
+        st.page_idx = 14;
+        st.font_size_pt = 16.5f;
+        st.dark_mode = true;
+        CHECK(db.save_reading_state(st));
+        CHECK(db.set_setting("frontlight_brightness", "70"));
+        CHECK(!db.list_opds_catalogs().empty());
+    }
+
+    // Reopen DB and verify persistence.
+    {
+        tome::library::Database db;
+        CHECK(db.open(db_path));
+        auto books = db.list_books();
+        CHECK(books.size() == 1);
+        tome::library::ReadingState loaded;
+        CHECK(db.load_reading_state(books[0].id, loaded));
+        CHECK(loaded.chapter_idx == 2);
+        CHECK(loaded.page_idx == 14);
+        CHECK(std::fabs(loaded.font_size_pt - 16.5f) < 0.01f);
+        CHECK(loaded.dark_mode == true);
+        CHECK(db.get_setting("frontlight_brightness") == "70");
+    }
+
+    // Wi-Fi aggressive power saving state machine.
+    tome::hal::mock::MockPowerWifi wifi(10);
+    CHECK(wifi.wifi_state() == tome::hal::WifiState::Off);
+    wifi.tick(1000);
+    {
+        tome::hal::WifiGuard g(wifi);
+        CHECK(wifi.wifi_state() == tome::hal::WifiState::Connected);
+        CHECK(wifi.wifi_refcount() == 1);
+    }
+    CHECK(wifi.wifi_refcount() == 0);
+    wifi.tick(5000);
+    CHECK(wifi.wifi_state() == tome::hal::WifiState::Connected);  // Still within 10s idle window
+    wifi.tick(12000);
+    CHECK(wifi.wifi_state() == tome::hal::WifiState::Off);  // Auto-disabled!
+    CHECK(wifi.wifi_enable_count() == 1);
+    CHECK(wifi.wifi_disable_count() == 1);
+
+    // USBMS toggle.
+    CHECK(!wifi.is_usbms_active());
+    CHECK(wifi.enter_usbms("/dev/mmcblk0p3", "/mnt/onboard"));
+    CHECK(wifi.is_usbms_active());
+    CHECK(wifi.exit_usbms());
+    CHECK(!wifi.is_usbms_active());
+
+    // Bluetooth 8BitDo Micro pairing & key mapping.
+    tome::hal::mock::MockBluetooth bt;
+    CHECK(bt.set_powered(true));
+    auto devs = bt.scan(1);
+    CHECK(!devs.empty() && devs[0].is_8bitdo);
+    CHECK(bt.pair_and_connect(devs[0].mac));
+    CHECK(bt.disconnect(devs[0].mac));
+    CHECK(tome::hal::BluetoothHAL::map_8bitdo_keycode(106) == tome::hal::KeyCode::BtNext);
+    CHECK(tome::hal::BluetoothHAL::map_8bitdo_keycode(105) == tome::hal::KeyCode::BtPrev);
+    CHECK(tome::hal::BluetoothHAL::map_8bitdo_keycode(304) == tome::hal::KeyCode::BtNext);
+    CHECK(tome::hal::BluetoothHAL::map_8bitdo_keycode(305) == tome::hal::KeyCode::BtPrev);
+
+    fs::remove_all(dir);
+}
+
+void test_opds_client_offline() {
+    fs::path dir = make_temp_dir("opds");
+    fs::path src_book = dir / "source.epub";
+    {
+        std::ofstream out(src_book, std::ios::binary);
+        out << "PK_SYNTHETIC_OPDS_EPUB_PAYLOAD";
+    }
+
+    const std::string xml =
+        R"(<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Test OPDS Catalog</title>
+  <link rel="search" href="/search.xml" type="application/opensearchdescription+xml"/>
+  <link rel="next" href="?page=2"/>
+  <entry>
+    <id>urn:book:1</id>
+    <title>Frankenstein</title>
+    <author><name>Mary Shelley</name></author>
+    <summary>A classic public-domain novel.</summary>
+    <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="file://)" +
+        src_book.string() + R"("/>
+  </entry>
+</feed>)";
+
+    tome::net::OpdsFeed feed;
+    CHECK(tome::net::OpdsClient::parse_feed(xml, "https://example.org/opds/root.xml", feed));
+    CHECK(feed.title == "Test OPDS Catalog");
+    CHECK(feed.search_url == "https://example.org/search.xml");
+    CHECK(feed.entries.size() == 1);
+    CHECK(feed.entries[0].title == "Frankenstein");
+    CHECK(feed.entries[0].author == "Mary Shelley");
+
+    const std::string os_xml =
+        R"(<OpenSearchDescription><Url type="application/atom+xml" template="https://example.org/search?q={searchTerms}"/></OpenSearchDescription>)";
+    std::string tmpl = tome::net::OpdsClient::parse_opensearch_template(os_xml);
+    CHECK(tome::net::OpdsClient::expand_search_url(tmpl, "mary shelley") ==
+          "https://example.org/search?q=mary%20shelley");
+
+    // End-to-end atomic download via libcurl file:// URL inside sandbox + automatic Wi-Fi guard.
+    tome::hal::mock::MockPowerWifi wifi(5);
+    tome::net::OpdsClient client(wifi);
+    std::string saved;
+    std::string err;
+    CHECK(client.download_entry(feed.entries[0], (dir / "downloads").string(), saved, {}, &err));
+    CHECK(fs::exists(saved));
+    CHECK(!fs::exists(saved + ".part"));
+    CHECK(wifi.wifi_enable_count() == 1);
+    wifi.tick(10000);
+    CHECK(wifi.wifi_state() == tome::hal::WifiState::Off);
+
+    fs::remove_all(dir);
+}
+
+}  // namespace
+
+int main() {
+    run_test("document_formats", test_document_formats);
+    run_test("typography_hyphenation_and_pagination", test_typography_hyphenation_and_pagination);
+    run_test("hotspots_touch_lock_display_and_frontlight",
+             test_hotspots_touch_lock_display_and_frontlight);
+    run_test("sqlite_wifi_usbms_bluetooth", test_sqlite_wifi_usbms_bluetooth);
+    run_test("opds_client_offline", test_opds_client_offline);
+
+    std::cout << "\nSummary: " << g_passed << " test groups passed, " << g_failed << " assertions failed.\n";
+    return g_failed == 0 ? 0 : 1;
+}

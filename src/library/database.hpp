@@ -1,0 +1,94 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace tome::library {
+
+struct BookRecord {
+    int64_t id = 0;
+    std::string path;
+    std::string content_hash;
+    std::string title;
+    std::string author;
+    std::string format;
+    int64_t file_size = 0;
+    int64_t mtime = 0;
+    int64_t added_at = 0;
+};
+
+struct ReadingState {
+    int64_t book_id = 0;
+    std::size_t chapter_idx = 0;
+    std::size_t page_idx = 0;
+    int font_family = 0;  // 0=Serif, 1=Sans, 2=Mono
+    float font_size_pt = 12.0f;
+    float line_height = 1.42f;
+    int margin_x = 80;
+    bool justify = true;
+    bool dark_mode = false;
+    int64_t last_read_at = 0;
+};
+
+struct OpdsCatalogRecord {
+    int64_t id = 0;
+    std::string name;
+    std::string url;
+    std::string username;
+    std::string password;
+};
+
+class Database {
+public:
+    Database() = default;
+    ~Database();
+
+    Database(const Database&) = delete;
+    Database& operator=(const Database&) = delete;
+
+    bool open(const std::string& db_path);
+    void close();
+    bool is_open() const { return db_ != nullptr; }
+
+    // Books
+    int64_t upsert_book(const BookRecord& book);
+    bool get_book_by_path(const std::string& path, BookRecord& out) const;
+    std::vector<BookRecord> list_books() const;
+
+    // Scans root_dir recursively for .epub, .pdf, .html, .htm, .xhtml, .md, .txt
+    // while skipping hidden directories (.kobo, .adds, .git, .Trash, etc.).
+    int scan_library_dir(const std::string& root_dir);
+
+    // Per-book reading state & layout settings
+    bool save_reading_state(const ReadingState& state);
+    bool load_reading_state(int64_t book_id, ReadingState& out) const;
+
+    // Pagination cache
+    bool save_pagination_cache(int64_t book_id, std::size_t chapter_idx,
+                               const std::string& layout_hash,
+                               std::size_t page_count,
+                               const std::vector<uint8_t>& payload);
+    bool load_pagination_cache(int64_t book_id, std::size_t chapter_idx,
+                               const std::string& layout_hash,
+                               std::size_t& out_page_count,
+                               std::vector<uint8_t>& out_payload) const;
+
+    // Global device settings (brightness, warmth, corner hotspots, refresh cadence, etc.)
+    bool set_setting(const std::string& key, const std::string& value);
+    std::string get_setting(const std::string& key, const std::string& default_value = "") const;
+
+    // OPDS 1.2 online catalog entries (stored strictly locally on device)
+    int64_t upsert_opds_catalog(const OpdsCatalogRecord& catalog);
+    std::vector<OpdsCatalogRecord> list_opds_catalogs() const;
+    bool delete_opds_catalog(int64_t id);
+
+private:
+    bool exec(const char* sql);
+    bool init_schema();
+    void seed_default_catalogs();
+
+    void* db_ = nullptr;  // sqlite3*
+};
+
+}  // namespace tome::library

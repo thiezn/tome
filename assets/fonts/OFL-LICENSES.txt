@@ -1,0 +1,21 @@
+Bundled Fonts — SIL Open Font License 1.1
+========================================
+
+All font files in this directory are licensed under the SIL Open Font License,
+Version 1.1 (https://scripts.sil.org/OFL):
+
+1. Academico (Regular, Bold, Italic, BoldItalic)
+   - Serif family optimized for long-form reading.
+   - Copyright (c) Steinberg Media Technologies / SIL OFL 1.1.
+
+2. Lato (Regular, RegularItalic)
+   - Humanist sans-serif family for UI labels and alternative reading mode.
+   - Copyright (c) Lukasz Dziedzic / SIL OFL 1.1.
+
+3. Source Code Pro (Regular, Bold)
+   - Monospace family for code blocks and technical documents.
+   - Copyright (c) Adobe / SIL OFL 1.1.
+
+These fonts are embedded directly into the `tome` executable at build time via
+`scripts/embed_fonts.py` so the binary runs standalone inside a chroot with no
+external font configuration required.

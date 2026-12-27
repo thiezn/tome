@@ -1,0 +1,166 @@
+#pragma once
+
+#include "hal/bluetooth.hpp"
+#include "hal/display.hpp"
+#include "hal/frontlight.hpp"
+#include "hal/input.hpp"
+#include "hal/power_wifi.hpp"
+
+#include <deque>
+#include <string>
+#include <vector>
+
+namespace tome::hal::mock {
+
+class MockDisplay : public DisplayHAL {
+public:
+    MockDisplay(int w = kKoboLibraColourWidth, int h = kKoboLibraColourHeight,
+                int dpi = kKoboLibraColourDpi);
+
+    int width() const override { return width_; }
+    int height() const override { return height_; }
+    int dpi() const override { return dpi_; }
+
+    uint32_t* framebuffer() override { return buffer_.data(); }
+    const uint32_t* framebuffer() const override { return buffer_.data(); }
+
+    bool dark_mode() const override { return dark_mode_; }
+    void set_dark_mode(bool enabled) override;
+
+    int full_refresh_interval() const override { return full_refresh_interval_; }
+    void set_full_refresh_interval(int turns) override {
+        full_refresh_interval_ = turns > 0 ? turns : 1;
+    }
+
+    void clear(uint8_t gray) override;
+    void flush(const Rect& region, RefreshMode mode) override;
+
+    RefreshStats refresh_stats() const override { return stats_; }
+
+    // Presented pixels after dark-mode LUT inversion (matches physical panel).
+    uint32_t presented_pixel(int x, int y) const;
+    bool save_ppm(const std::string& path) const;
+    bool save_pgm(const std::string& path) const;
+
+protected:
+    int width_;
+    int height_;
+    int dpi_;
+    bool dark_mode_ = false;
+    int full_refresh_interval_ = 8;
+    std::vector<uint32_t> buffer_;
+    std::vector<uint32_t> presented_;
+    RefreshStats stats_{};
+};
+
+class MockInput : public InputHAL {
+public:
+    void push_event(const InputEvent& ev);
+    void push_tap(int x, int y, uint64_t down_ms = 0, uint64_t duration_ms = 40);
+    void push_swipe(int x0, int y0, int x1, int y1, uint64_t start_ms = 0);
+    void push_key(KeyCode key, bool bluetooth = false, uint16_t raw_code = 0);
+
+    bool poll_event(InputEvent& out, int timeout_ms) override;
+    void rescan_devices() override { ++rescan_count_; }
+    int rescan_count() const { return rescan_count_; }
+
+private:
+    std::deque<InputEvent> queue_;
+    int rescan_count_ = 0;
+};
+
+class MockFrontlight : public FrontlightHAL {
+public:
+    int brightness() const override { return brightness_; }
+    void set_brightness(int pct) override;
+
+    int warmth() const override { return warmth_; }
+    void set_warmth(int pct) override;
+
+    int brightness_pwm(int max_pwm = 255) const { return perceptual_pwm(brightness_, max_pwm); }
+    int warmth_pwm(int max_pwm = 255) const { return perceptual_pwm(warmth_, max_pwm); }
+
+private:
+    int brightness_ = 40;
+    int warmth_ = 30;
+};
+
+class MockPowerWifi : public PowerWifiHAL {
+public:
+    explicit MockPowerWifi(int idle_timeout_sec = 60);
+
+    bool acquire_wifi() override;
+    void release_wifi() override;
+    int wifi_refcount() const override { return refcount_; }
+    void force_wifi_off() override;
+
+    int idle_timeout_sec() const override { return idle_timeout_sec_; }
+    void set_idle_timeout_sec(int seconds) override {
+        idle_timeout_sec_ = seconds > 0 ? seconds : 1;
+    }
+
+    void tick(uint64_t now_ms) override;
+    void set_now_ms(uint64_t now_ms) { last_now_ms_ = now_ms; }
+
+    WifiState wifi_state() const override { return state_; }
+    std::vector<WifiNetwork> scan_networks() override;
+    bool connect(const std::string& ssid, const std::string& psk) override;
+
+    int battery_percent() const override { return battery_; }
+    bool is_charging() const override { return charging_; }
+    void set_battery(int pct, bool charging) {
+        battery_ = pct;
+        charging_ = charging;
+    }
+
+    bool enter_usbms(const std::string& device_node, const std::string& mount_point) override;
+    bool exit_usbms() override;
+    bool is_usbms_active() const override { return usbms_active_; }
+    std::string usb_mode_label() const override { return usb_mode_; }
+
+    void request_exit_to_nickel() override { exit_to_nickel_ = true; }
+    void request_reboot() override { reboot_ = true; }
+    bool should_exit_to_nickel() const override { return exit_to_nickel_; }
+    bool should_reboot() const override { return reboot_; }
+
+    int wifi_enable_count() const { return enable_count_; }
+    int wifi_disable_count() const { return disable_count_; }
+    const std::string& connected_ssid() const { return connected_ssid_; }
+
+private:
+    WifiState state_ = WifiState::Off;
+    int refcount_ = 0;
+    int idle_timeout_sec_ = 60;
+    uint64_t last_now_ms_ = 0;
+    uint64_t idle_since_ms_ = 0;
+    bool idle_timer_running_ = false;
+    int enable_count_ = 0;
+    int disable_count_ = 0;
+    std::string connected_ssid_;
+
+    int battery_ = 84;
+    bool charging_ = false;
+
+    bool usbms_active_ = false;
+    std::string usb_mode_ = "Off";
+    bool exit_to_nickel_ = false;
+    bool reboot_ = false;
+};
+
+class MockBluetooth : public BluetoothHAL {
+public:
+    MockBluetooth();
+
+    bool is_powered() const override { return powered_; }
+    bool set_powered(bool on) override;
+    std::vector<BtDevice> scan(int timeout_sec = 5) override;
+    bool pair_and_connect(const std::string& mac) override;
+    bool disconnect(const std::string& mac) override;
+    std::vector<BtDevice> known_devices() const override { return devices_; }
+
+private:
+    bool powered_ = false;
+    std::vector<BtDevice> devices_;
+};
+
+}  // namespace tome::hal::mock

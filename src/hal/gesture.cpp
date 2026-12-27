@@ -1,0 +1,191 @@
+#include "hal/gesture.hpp"
+
+#include <cstdlib>
+
+namespace tome::hal {
+
+const char* corner_action_name(CornerAction action) {
+    switch (action) {
+        case CornerAction::None:            return "none";
+        case CornerAction::ToggleDarkMode:  return "toggle_dark_mode";
+        case CornerAction::ToggleTouchLock: return "toggle_touch_lock";
+        case CornerAction::BrightnessUp:    return "brightness_up";
+        case CornerAction::BrightnessDown:  return "brightness_down";
+        case CornerAction::FullRefresh:     return "full_refresh";
+        case CornerAction::OpenMenu:        return "open_menu";
+    }
+    return "none";
+}
+
+CornerAction corner_action_from_string(const std::string& name) {
+    if (name == "toggle_dark_mode")  return CornerAction::ToggleDarkMode;
+    if (name == "toggle_touch_lock") return CornerAction::ToggleTouchLock;
+    if (name == "brightness_up")     return CornerAction::BrightnessUp;
+    if (name == "brightness_down")   return CornerAction::BrightnessDown;
+    if (name == "full_refresh")      return CornerAction::FullRefresh;
+    if (name == "open_menu")         return CornerAction::OpenMenu;
+    return CornerAction::None;
+}
+
+GestureRecognizer::GestureRecognizer(GestureConfig config) : cfg_(config) {}
+
+void GestureRecognizer::set_corner_action(CornerSlot slot, CornerAction action) {
+    cfg_.corners[static_cast<std::size_t>(slot)] = action;
+}
+
+CornerAction GestureRecognizer::corner_action(CornerSlot slot) const {
+    return cfg_.corners[static_cast<std::size_t>(slot)];
+}
+
+int GestureRecognizer::hit_test_corner(int x, int y) const {
+    const int s = cfg_.corner_size;
+    if (x < s && y < s) return static_cast<int>(CornerSlot::TopLeft);
+    if (x >= cfg_.width - s && y < s) return static_cast<int>(CornerSlot::TopRight);
+    if (x < s && y >= cfg_.height - s) return static_cast<int>(CornerSlot::BottomLeft);
+    if (x >= cfg_.width - s && y >= cfg_.height - s) return static_cast<int>(CornerSlot::BottomRight);
+    return -1;
+}
+
+UiAction GestureRecognizer::action_for_corner(CornerAction ca) const {
+    UiAction out;
+    out.from_touch = true;
+    switch (ca) {
+        case CornerAction::None:            out.type = UiActionType::None; break;
+        case CornerAction::ToggleDarkMode:  out.type = UiActionType::ToggleDarkMode; break;
+        case CornerAction::ToggleTouchLock: out.type = UiActionType::ToggleTouchLock; break;
+        case CornerAction::BrightnessUp:    out.type = UiActionType::BrightnessUp; break;
+        case CornerAction::BrightnessDown:  out.type = UiActionType::BrightnessDown; break;
+        case CornerAction::FullRefresh:     out.type = UiActionType::FullRefresh; break;
+        case CornerAction::OpenMenu:        out.type = UiActionType::OpenMenu; break;
+    }
+    return out;
+}
+
+UiAction GestureRecognizer::action_for_key(KeyCode key) const {
+    UiAction out;
+    out.from_touch = false;
+    switch (key) {
+        case KeyCode::PageNext:
+        case KeyCode::BtNext:
+            out.type = UiActionType::NextPage;
+            break;
+        case KeyCode::PagePrev:
+        case KeyCode::BtPrev:
+            out.type = UiActionType::PrevPage;
+            break;
+        case KeyCode::Menu:
+        case KeyCode::Home:
+        case KeyCode::Back:
+        case KeyCode::BtMenu:
+            out.type = UiActionType::OpenMenu;
+            break;
+        case KeyCode::VolumeUp:
+        case KeyCode::BtBrightUp:
+            out.type = UiActionType::BrightnessUp;
+            break;
+        case KeyCode::VolumeDown:
+        case KeyCode::BtBrightDown:
+            out.type = UiActionType::BrightnessDown;
+            break;
+        case KeyCode::BtDarkMode:
+            out.type = UiActionType::ToggleDarkMode;
+            break;
+        case KeyCode::Power:
+            out.type = UiActionType::ToggleTouchLock;
+            break;
+        default:
+            break;
+    }
+    return out;
+}
+
+UiAction GestureRecognizer::process(const InputEvent& ev) {
+    UiAction out;
+
+    switch (ev.type) {
+        case InputEventType::Quit:
+            out.type = UiActionType::Quit;
+            return out;
+
+        case InputEventType::KeyPress:
+        case InputEventType::BluetoothHidKey:
+            // Physical buttons and Bluetooth HID remain active even when touch is locked.
+            return action_for_key(ev.key);
+
+        case InputEventType::KeyRelease:
+            return out;
+
+        case InputEventType::TouchDown:
+            touch_active_ = true;
+            down_x_ = ev.x;
+            down_y_ = ev.y;
+            down_time_ms_ = ev.timestamp_ms;
+            down_corner_ = hit_test_corner(ev.x, ev.y);
+            return out;
+
+        case InputEventType::TouchMove:
+            return out;
+
+        case InputEventType::TouchUp: {
+            if (!touch_active_) return out;
+            touch_active_ = false;
+
+            const int dx = ev.x - down_x_;
+            const int dy = ev.y - down_y_;
+            const uint64_t duration =
+                (ev.timestamp_ms >= down_time_ms_) ? (ev.timestamp_ms - down_time_ms_) : 0;
+            const int up_corner = hit_test_corner(ev.x, ev.y);
+
+            if (touch_locked_) {
+                // Allow deliberate long-press on the ToggleTouchLock corner to unlock.
+                if (down_corner_ >= 0 && down_corner_ == up_corner &&
+                    cfg_.corners[static_cast<std::size_t>(down_corner_)] ==
+                        CornerAction::ToggleTouchLock &&
+                    duration >= static_cast<uint64_t>(cfg_.unlock_long_press_ms)) {
+                    out.type = UiActionType::ToggleTouchLock;
+                    out.from_touch = true;
+                    return out;
+                }
+                out.from_touch = true;
+                out.suppressed_by_lock = true;
+                return out;
+            }
+
+            // Horizontal swipe takes precedence over tap zones.
+            if (std::abs(dx) >= cfg_.swipe_threshold && std::abs(dx) > std::abs(dy)) {
+                out.from_touch = true;
+                out.type = (dx < 0) ? UiActionType::NextPage : UiActionType::PrevPage;
+                return out;
+            }
+
+            // Corner hotspot tap.
+            if (down_corner_ >= 0 && down_corner_ == up_corner) {
+                return action_for_corner(cfg_.corners[static_cast<std::size_t>(down_corner_)]);
+            }
+
+            // Standard tap zones: left 30% prev, center 40% menu, right 30% next.
+            out.from_touch = true;
+            out.x = ev.x;
+            out.y = ev.y;
+            const int left_edge = (cfg_.width * 30) / 100;
+            const int right_edge = (cfg_.width * 70) / 100;
+            if (ev.x < left_edge) {
+                out.type = UiActionType::PrevPage;
+            } else if (ev.x >= right_edge) {
+                out.type = UiActionType::NextPage;
+            } else if (ev.y > cfg_.height * 25 / 100 && ev.y < cfg_.height * 75 / 100) {
+                out.type = UiActionType::OpenMenu;
+            } else {
+                out.type = UiActionType::TapPoint;
+            }
+            return out;
+        }
+
+        case InputEventType::None:
+            break;
+    }
+
+    return out;
+}
+
+}  // namespace tome::hal

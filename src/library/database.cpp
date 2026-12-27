@@ -1,0 +1,490 @@
+#include "library/database.hpp"
+
+#include "doc/document.hpp"
+
+#include <sqlite3.h>
+
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <sstream>
+
+namespace tome::library {
+namespace {
+
+int64_t now_epoch() {
+    using namespace std::chrono;
+    return duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
+}
+
+std::string make_quick_hash(const std::string& path, int64_t size, int64_t mtime) {
+    std::ostringstream oss;
+    oss << path << ':' << size << ':' << mtime;
+    std::size_t h = std::hash<std::string>{}(oss.str());
+    std::ostringstream hex;
+    hex << std::hex << h;
+    return hex.str();
+}
+
+std::string col_text(sqlite3_stmt* st, int col) {
+    const unsigned char* p = sqlite3_column_text(st, col);
+    return p ? reinterpret_cast<const char*>(p) : "";
+}
+
+bool is_supported_book_ext(const std::string& ext) {
+    return ext == "epub" || ext == "pdf" || ext == "html" || ext == "htm" ||
+           ext == "xhtml" || ext == "md" || ext == "markdown" || ext == "txt";
+}
+
+}  // namespace
+
+Database::~Database() { close(); }
+
+bool Database::open(const std::string& db_path) {
+    close();
+    sqlite3* db = nullptr;
+    if (sqlite3_open(db_path.c_str(), &db) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return false;
+    }
+    db_ = db;
+    exec("PRAGMA journal_mode=WAL;");
+    exec("PRAGMA synchronous=NORMAL;");
+    exec("PRAGMA foreign_keys=ON;");
+    if (!init_schema()) {
+        close();
+        return false;
+    }
+    seed_default_catalogs();
+    return true;
+}
+
+void Database::close() {
+    if (db_) {
+        sqlite3_close(static_cast<sqlite3*>(db_));
+        db_ = nullptr;
+    }
+}
+
+bool Database::exec(const char* sql) {
+    if (!db_) return false;
+    char* err = nullptr;
+    int rc = sqlite3_exec(static_cast<sqlite3*>(db_), sql, nullptr, nullptr, &err);
+    if (err) sqlite3_free(err);
+    return rc == SQLITE_OK;
+}
+
+bool Database::init_schema() {
+    const char* schema = R"SQL(
+        CREATE TABLE IF NOT EXISTS books (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            path TEXT NOT NULL UNIQUE,
+            content_hash TEXT NOT NULL,
+            title TEXT NOT NULL,
+            author TEXT NOT NULL DEFAULT '',
+            format TEXT NOT NULL,
+            file_size INTEGER NOT NULL DEFAULT 0,
+            mtime INTEGER NOT NULL DEFAULT 0,
+            added_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS reading_state (
+            book_id INTEGER PRIMARY KEY,
+            chapter_idx INTEGER NOT NULL DEFAULT 0,
+            page_idx INTEGER NOT NULL DEFAULT 0,
+            font_family INTEGER NOT NULL DEFAULT 0,
+            font_size_pt REAL NOT NULL DEFAULT 12.0,
+            line_height REAL NOT NULL DEFAULT 1.42,
+            margin_x INTEGER NOT NULL DEFAULT 80,
+            justify INTEGER NOT NULL DEFAULT 1,
+            dark_mode INTEGER NOT NULL DEFAULT 0,
+            last_read_at INTEGER NOT NULL,
+            FOREIGN KEY(book_id) REFERENCES books(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS pagination_cache (
+            book_id INTEGER NOT NULL,
+            chapter_idx INTEGER NOT NULL,
+            layout_hash TEXT NOT NULL,
+            page_count INTEGER NOT NULL,
+            payload BLOB NOT NULL,
+            PRIMARY KEY(book_id, chapter_idx, layout_hash),
+            FOREIGN KEY(book_id) REFERENCES books(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS opds_catalogs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            url TEXT NOT NULL UNIQUE,
+            username TEXT NOT NULL DEFAULT '',
+            password TEXT NOT NULL DEFAULT ''
+        );
+    )SQL";
+    return exec(schema);
+}
+
+void Database::seed_default_catalogs() {
+    if (!list_opds_catalogs().empty()) return;
+    upsert_opds_catalog({0, "Standard Ebooks", "https://standardebooks.org/feeds/opds", "", ""});
+    upsert_opds_catalog({0, "Project Gutenberg", "https://m.gutenberg.org/ebooks.opds/", "", ""});
+}
+
+int64_t Database::upsert_book(const BookRecord& book) {
+    if (!db_) return 0;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql = R"SQL(
+        INSERT INTO books(path, content_hash, title, author, format, file_size, mtime, added_at)
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(path) DO UPDATE SET
+            content_hash=excluded.content_hash,
+            title=excluded.title,
+            author=excluded.author,
+            format=excluded.format,
+            file_size=excluded.file_size,
+            mtime=excluded.mtime;
+    )SQL";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return 0;
+
+    int64_t added = book.added_at > 0 ? book.added_at : now_epoch();
+    sqlite3_bind_text(st, 1, book.path.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, book.content_hash.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 3, book.title.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 4, book.author.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 5, book.format.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 6, book.file_size);
+    sqlite3_bind_int64(st, 7, book.mtime);
+    sqlite3_bind_int64(st, 8, added);
+
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) return 0;
+
+    BookRecord rec;
+    if (get_book_by_path(book.path, rec)) return rec.id;
+    return 0;
+}
+
+bool Database::get_book_by_path(const std::string& path, BookRecord& out) const {
+    if (!db_) return false;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql =
+        "SELECT id, path, content_hash, title, author, format, file_size, mtime, added_at "
+        "FROM books WHERE path = ?;";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_text(st, 1, path.c_str(), -1, SQLITE_TRANSIENT);
+
+    bool found = false;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        out.id = sqlite3_column_int64(st, 0);
+        out.path = col_text(st, 1);
+        out.content_hash = col_text(st, 2);
+        out.title = col_text(st, 3);
+        out.author = col_text(st, 4);
+        out.format = col_text(st, 5);
+        out.file_size = sqlite3_column_int64(st, 6);
+        out.mtime = sqlite3_column_int64(st, 7);
+        out.added_at = sqlite3_column_int64(st, 8);
+        found = true;
+    }
+    sqlite3_finalize(st);
+    return found;
+}
+
+std::vector<BookRecord> Database::list_books() const {
+    std::vector<BookRecord> out;
+    if (!db_) return out;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql =
+        "SELECT b.id, b.path, b.content_hash, b.title, b.author, b.format, b.file_size, b.mtime, b.added_at "
+        "FROM books b LEFT JOIN reading_state r ON b.id = r.book_id "
+        "ORDER BY COALESCE(r.last_read_at, 0) DESC, b.title ASC;";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return out;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        BookRecord rec;
+        rec.id = sqlite3_column_int64(st, 0);
+        rec.path = col_text(st, 1);
+        rec.content_hash = col_text(st, 2);
+        rec.title = col_text(st, 3);
+        rec.author = col_text(st, 4);
+        rec.format = col_text(st, 5);
+        rec.file_size = sqlite3_column_int64(st, 6);
+        rec.mtime = sqlite3_column_int64(st, 7);
+        rec.added_at = sqlite3_column_int64(st, 8);
+        out.push_back(std::move(rec));
+    }
+    sqlite3_finalize(st);
+    return out;
+}
+
+int Database::scan_library_dir(const std::string& root_dir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::exists(root_dir, ec) || !fs::is_directory(root_dir, ec)) return 0;
+
+    int discovered = 0;
+    fs::recursive_directory_iterator it(
+        root_dir, fs::directory_options::skip_permission_denied, ec);
+    fs::recursive_directory_iterator end;
+
+    for (; it != end; it.increment(ec)) {
+        if (ec) {
+            ec.clear();
+            continue;
+        }
+        const auto& entry = *it;
+        std::string name = entry.path().filename().string();
+        if (entry.is_directory(ec)) {
+            // Never scan hidden Kobo/KOReader system directories (.kobo, .adds, .git, etc.).
+            if (!name.empty() && name[0] == '.') {
+                it.disable_recursion_pending();
+            }
+            continue;
+        }
+        if (!entry.is_regular_file(ec)) continue;
+        if (!name.empty() && name[0] == '.') continue;
+
+        std::string path = entry.path().string();
+        std::string ext = doc::format_from_extension(path);
+        if (!is_supported_book_ext(ext)) continue;
+
+        int64_t fsize = static_cast<int64_t>(entry.file_size(ec));
+        int64_t mtime = std::chrono::duration_cast<std::chrono::seconds>(
+                            entry.last_write_time(ec).time_since_epoch())
+                            .count();
+
+        BookRecord rec;
+        rec.path = path;
+        rec.content_hash = make_quick_hash(path, fsize, mtime);
+        rec.title = doc::stem_from_path(path);
+        rec.format = ext;
+        rec.file_size = fsize;
+        rec.mtime = mtime;
+
+        // Avoid re-parsing metadata if already indexed with same size & mtime.
+        BookRecord existing;
+        if (get_book_by_path(path, existing) && existing.file_size == fsize &&
+            existing.mtime == mtime) {
+            ++discovered;
+            continue;
+        }
+
+        if (upsert_book(rec) > 0) ++discovered;
+    }
+
+    return discovered;
+}
+
+bool Database::save_reading_state(const ReadingState& s) {
+    if (!db_ || s.book_id <= 0) return false;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql = R"SQL(
+        INSERT INTO reading_state(
+            book_id, chapter_idx, page_idx, font_family, font_size_pt,
+            line_height, margin_x, justify, dark_mode, last_read_at
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(book_id) DO UPDATE SET
+            chapter_idx=excluded.chapter_idx,
+            page_idx=excluded.page_idx,
+            font_family=excluded.font_family,
+            font_size_pt=excluded.font_size_pt,
+            line_height=excluded.line_height,
+            margin_x=excluded.margin_x,
+            justify=excluded.justify,
+            dark_mode=excluded.dark_mode,
+            last_read_at=excluded.last_read_at;
+    )SQL";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+
+    int64_t ts = s.last_read_at > 0 ? s.last_read_at : now_epoch();
+    sqlite3_bind_int64(st, 1, s.book_id);
+    sqlite3_bind_int64(st, 2, static_cast<int64_t>(s.chapter_idx));
+    sqlite3_bind_int64(st, 3, static_cast<int64_t>(s.page_idx));
+    sqlite3_bind_int(st, 4, s.font_family);
+    sqlite3_bind_double(st, 5, s.font_size_pt);
+    sqlite3_bind_double(st, 6, s.line_height);
+    sqlite3_bind_int(st, 7, s.margin_x);
+    sqlite3_bind_int(st, 8, s.justify ? 1 : 0);
+    sqlite3_bind_int(st, 9, s.dark_mode ? 1 : 0);
+    sqlite3_bind_int64(st, 10, ts);
+
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE;
+}
+
+bool Database::load_reading_state(int64_t book_id, ReadingState& out) const {
+    if (!db_ || book_id <= 0) return false;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql =
+        "SELECT book_id, chapter_idx, page_idx, font_family, font_size_pt, "
+        "line_height, margin_x, justify, dark_mode, last_read_at "
+        "FROM reading_state WHERE book_id = ?;";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_int64(st, 1, book_id);
+
+    bool found = false;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        out.book_id = sqlite3_column_int64(st, 0);
+        out.chapter_idx = static_cast<std::size_t>(sqlite3_column_int64(st, 1));
+        out.page_idx = static_cast<std::size_t>(sqlite3_column_int64(st, 2));
+        out.font_family = sqlite3_column_int(st, 3);
+        out.font_size_pt = static_cast<float>(sqlite3_column_double(st, 4));
+        out.line_height = static_cast<float>(sqlite3_column_double(st, 5));
+        out.margin_x = sqlite3_column_int(st, 6);
+        out.justify = sqlite3_column_int(st, 7) != 0;
+        out.dark_mode = sqlite3_column_int(st, 8) != 0;
+        out.last_read_at = sqlite3_column_int64(st, 9);
+        found = true;
+    }
+    sqlite3_finalize(st);
+    return found;
+}
+
+bool Database::save_pagination_cache(int64_t book_id, std::size_t chapter_idx,
+                                     const std::string& layout_hash,
+                                     std::size_t page_count,
+                                     const std::vector<uint8_t>& payload) {
+    if (!db_ || book_id <= 0) return false;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql = R"SQL(
+        INSERT INTO pagination_cache(book_id, chapter_idx, layout_hash, page_count, payload)
+        VALUES(?, ?, ?, ?, ?)
+        ON CONFLICT(book_id, chapter_idx, layout_hash) DO UPDATE SET
+            page_count=excluded.page_count,
+            payload=excluded.payload;
+    )SQL";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_int64(st, 1, book_id);
+    sqlite3_bind_int64(st, 2, static_cast<int64_t>(chapter_idx));
+    sqlite3_bind_text(st, 3, layout_hash.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 4, static_cast<int64_t>(page_count));
+    sqlite3_bind_blob(st, 5, payload.data(), static_cast<int>(payload.size()), SQLITE_TRANSIENT);
+
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE;
+}
+
+bool Database::load_pagination_cache(int64_t book_id, std::size_t chapter_idx,
+                                     const std::string& layout_hash,
+                                     std::size_t& out_page_count,
+                                     std::vector<uint8_t>& out_payload) const {
+    if (!db_ || book_id <= 0) return false;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql =
+        "SELECT page_count, payload FROM pagination_cache "
+        "WHERE book_id = ? AND chapter_idx = ? AND layout_hash = ?;";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_int64(st, 1, book_id);
+    sqlite3_bind_int64(st, 2, static_cast<int64_t>(chapter_idx));
+    sqlite3_bind_text(st, 3, layout_hash.c_str(), -1, SQLITE_TRANSIENT);
+
+    bool found = false;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        out_page_count = static_cast<std::size_t>(sqlite3_column_int64(st, 0));
+        const uint8_t* blob = static_cast<const uint8_t*>(sqlite3_column_blob(st, 1));
+        int len = sqlite3_column_bytes(st, 1);
+        out_payload.assign(blob, blob + std::max(0, len));
+        found = true;
+    }
+    sqlite3_finalize(st);
+    return found;
+}
+
+bool Database::set_setting(const std::string& key, const std::string& value) {
+    if (!db_) return false;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql =
+        "INSERT INTO settings(key, value) VALUES(?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value;";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_text(st, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, value.c_str(), -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE;
+}
+
+std::string Database::get_setting(const std::string& key, const std::string& default_value) const {
+    if (!db_) return default_value;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql = "SELECT value FROM settings WHERE key = ?;";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return default_value;
+    sqlite3_bind_text(st, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+    std::string val = default_value;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        val = col_text(st, 0);
+    }
+    sqlite3_finalize(st);
+    return val;
+}
+
+int64_t Database::upsert_opds_catalog(const OpdsCatalogRecord& c) {
+    if (!db_) return 0;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql = R"SQL(
+        INSERT INTO opds_catalogs(name, url, username, password) VALUES(?, ?, ?, ?)
+        ON CONFLICT(url) DO UPDATE SET
+            name=excluded.name,
+            username=excluded.username,
+            password=excluded.password;
+    )SQL";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return 0;
+    sqlite3_bind_text(st, 1, c.name.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, c.url.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 3, c.username.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 4, c.password.c_str(), -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) return 0;
+    return sqlite3_last_insert_rowid(db);
+}
+
+std::vector<OpdsCatalogRecord> Database::list_opds_catalogs() const {
+    std::vector<OpdsCatalogRecord> out;
+    if (!db_) return out;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql = "SELECT id, name, url, username, password FROM opds_catalogs ORDER BY id ASC;";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return out;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        OpdsCatalogRecord r;
+        r.id = sqlite3_column_int64(st, 0);
+        r.name = col_text(st, 1);
+        r.url = col_text(st, 2);
+        r.username = col_text(st, 3);
+        r.password = col_text(st, 4);
+        out.push_back(std::move(r));
+    }
+    sqlite3_finalize(st);
+    return out;
+}
+
+bool Database::delete_opds_catalog(int64_t id) {
+    if (!db_ || id <= 0) return false;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql = "DELETE FROM opds_catalogs WHERE id = ?;";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_int64(st, 1, id);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE;
+}
+
+}  // namespace tome::library

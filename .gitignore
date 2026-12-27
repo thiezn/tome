@@ -1,0 +1,14 @@
+build/
+build-arm/
+dist/
+.DS_Store
+*.db
+*.db-wal
+*.db-shm
+wifi.conf
+opds_secrets.conf
+*.part
+*.o
+*.a
+*.pgm
+*.ppm

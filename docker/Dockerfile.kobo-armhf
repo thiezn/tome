@@ -1,0 +1,36 @@
+FROM debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN dpkg --add-architecture armhf && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends \
+      build-essential \
+      crossbuild-essential-armhf \
+      cmake \
+      ninja-build \
+      pkg-config \
+      python3 \
+      ca-certificates \
+      file \
+      libfreetype-dev:armhf \
+      libharfbuzz-dev:armhf \
+      libgumbo-dev:armhf \
+      libmd4c-dev:armhf \
+      libexpat1-dev:armhf \
+      libcurl4-openssl-dev:armhf \
+      libsqlite3-dev:armhf \
+      zlib1g-dev:armhf \
+      libmupdf-dev:armhf \
+      libjbig2dec0-dev:armhf \
+      libopenjp2-7-dev:armhf \
+      libjpeg-dev:armhf \
+      libpng-dev:armhf \
+      libssl-dev:armhf \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+
+RUN printf '#!/bin/sh\nset -e\ncmake -B /src/build-arm -G Ninja -DCMAKE_TOOLCHAIN_FILE=/src/cmake/kobo-armhf.cmake -DCMAKE_BUILD_TYPE=Release\ncmake --build /src/build-arm -j$(nproc)\nmkdir -p /src/dist/kobo-lib\nfor lib in $(arm-linux-gnueabihf-readelf -d /src/build-arm/tome | awk "/NEEDED/ {gsub(/\\[|\\]/,\\\"\\\",\\$5); print \\$5}"); do\n  for dir in /usr/lib/arm-linux-gnueabihf /lib/arm-linux-gnueabihf; do\n    if [ -e "$dir/$lib" ]; then\n      cp -L "$dir/$lib" /src/dist/kobo-lib/ || true\n    fi\n  done\ndone\nfile /src/build-arm/tome\n' > /build.sh && chmod +x /build.sh
+
+CMD ["/build.sh"]

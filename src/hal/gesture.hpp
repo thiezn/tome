@@ -1,0 +1,101 @@
+#pragma once
+
+#include "hal/input.hpp"
+
+#include <array>
+#include <cstdint>
+#include <string>
+
+namespace tome::hal {
+
+enum class CornerSlot {
+    TopLeft = 0,
+    TopRight = 1,
+    BottomLeft = 2,
+    BottomRight = 3
+};
+
+enum class CornerAction {
+    None = 0,
+    ToggleDarkMode,
+    ToggleTouchLock,
+    BrightnessUp,
+    BrightnessDown,
+    FullRefresh,
+    OpenMenu
+};
+
+const char* corner_action_name(CornerAction action);
+CornerAction corner_action_from_string(const std::string& name);
+
+struct GestureConfig {
+    int width = 1264;
+    int height = 1680;
+    int corner_size = 140;
+    int swipe_threshold = 80;
+    int unlock_long_press_ms = 600;
+    std::array<CornerAction, 4> corners = {
+        CornerAction::ToggleDarkMode,   // TopLeft
+        CornerAction::ToggleTouchLock,  // TopRight
+        CornerAction::BrightnessDown,   // BottomLeft
+        CornerAction::BrightnessUp,     // BottomRight
+    };
+};
+
+enum class UiActionType {
+    None = 0,
+    NextPage,
+    PrevPage,
+    OpenMenu,
+    TapPoint,
+    ToggleDarkMode,
+    ToggleTouchLock,
+    BrightnessUp,
+    BrightnessDown,
+    FullRefresh,
+    Quit
+};
+
+struct UiAction {
+    UiActionType type = UiActionType::None;
+    int x = 0;
+    int y = 0;
+    bool from_touch = false;
+    bool suppressed_by_lock = false;
+};
+
+class GestureRecognizer {
+public:
+    explicit GestureRecognizer(GestureConfig config = {});
+
+    GestureConfig& config() { return cfg_; }
+    const GestureConfig& config() const { return cfg_; }
+
+    bool touch_locked() const { return touch_locked_; }
+    void set_touch_locked(bool locked) { touch_locked_ = locked; }
+
+    void set_corner_action(CornerSlot slot, CornerAction action);
+    CornerAction corner_action(CornerSlot slot) const;
+
+    // Interpret a raw input event into a semantic UI action.
+    // While touch_locked() is true:
+    //  - Normal touch taps and swipes are suppressed (suppressed_by_lock = true).
+    //  - Physical buttons and Bluetooth HID remain 100% active.
+    //  - Long-pressing (>= unlock_long_press_ms) on the ToggleTouchLock corner unlocks touch.
+    UiAction process(const InputEvent& ev);
+
+private:
+    int hit_test_corner(int x, int y) const;
+    UiAction action_for_corner(CornerAction ca) const;
+    UiAction action_for_key(KeyCode key) const;
+
+    GestureConfig cfg_;
+    bool touch_locked_ = false;
+    bool touch_active_ = false;
+    int down_x_ = 0;
+    int down_y_ = 0;
+    uint64_t down_time_ms_ = 0;
+    int down_corner_ = -1;
+};
+
+}  // namespace tome::hal
