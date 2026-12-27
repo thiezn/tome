@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <sstream>
 
@@ -101,9 +102,13 @@ bool App::open_book(const std::string& path) {
     std::string err;
     auto loaded = doc::open_document(path, &err);
     if (!loaded) {
+        std::fprintf(stderr, "[Tome] open_book FAILED path='%s' err='%s'\n",
+                     path.c_str(), err.c_str());
         show_toast("Open failed");
         return false;
     }
+    std::fprintf(stderr, "[Tome] open_book OK path='%s' chapters=%zu\n",
+                 path.c_str(), loaded->chapter_count());
 
     doc_ = std::move(loaded);
     page_cache_.clear();
@@ -278,6 +283,7 @@ void App::render_sleep_screen(const std::string& headline, const std::string& su
 
 void App::toggle_standby() {
     if (!sleeping_) {
+        std::fprintf(stderr, "[Tome] entering standby\n");
         save_current_book_state();
         save_settings();
         power_wifi_.force_wifi_off();
@@ -302,6 +308,7 @@ void App::toggle_standby() {
 }
 
 void App::trigger_power_off() {
+    std::fprintf(stderr, "[Tome] triggering power off (exit 43)\n");
     save_current_book_state();
     save_settings();
     power_wifi_.force_wifi_off();
@@ -410,6 +417,7 @@ void App::handle_event(const hal::InputEvent& ev) {
             if (view_ == AppView::Library) {
                 // Top-right [Settings] button
                 if (act.y < 145 && act.x >= w - 290) {
+                    std::fprintf(stderr, "[Tome] Library tap -> Settings (%d,%d)\n", act.x, act.y);
                     set_view(AppView::Settings);
                     render();
                     return;
@@ -417,6 +425,7 @@ void App::handle_event(const hal::InputEvent& ev) {
                 // Top-right [Folders] button when inside a category
                 if (!current_category_.empty() && act.y < 145 &&
                     act.x >= w - 500 && act.x < w - 290) {
+                    std::fprintf(stderr, "[Tome] Library tap -> Folders (%d,%d)\n", act.x, act.y);
                     current_category_.clear();
                     library_page_ = 0;
                     refresh_library_lists();
@@ -449,6 +458,8 @@ void App::handle_event(const hal::InputEvent& ev) {
                             } else {
                                 current_category_ = "__ALL__";
                             }
+                            std::fprintf(stderr, "[Tome] Library open folder '%s' (%d,%d)\n",
+                                         current_category_.c_str(), act.x, act.y);
                             library_page_ = 0;
                             refresh_library_lists();
                             render();
@@ -490,6 +501,7 @@ void App::handle_event(const hal::InputEvent& ev) {
                 }
                 if (act.y >= 175) {
                     int row = (act.y - 175) / 110;
+                    std::fprintf(stderr, "[Tome] Settings tap row=%d (%d,%d)\n", row, act.x, act.y);
                     switch (row) {
                         case 0:
                             set_view(AppView::Library);

@@ -1,7 +1,6 @@
 #include "doc/epub_document.hpp"
 
 #include "doc/html_document.hpp"
-#include "doc/zip_reader.hpp"
 
 #include <expat.h>
 
@@ -104,14 +103,14 @@ void XMLCALL opf_end(void* user, const XML_Char* name) {
 }  // namespace
 
 std::unique_ptr<EpubDocument> EpubDocument::open(const std::string& path, std::string* error_out) {
-    ZipReader zip;
-    if (!zip.open_file(path)) {
+    auto doc = std::unique_ptr<EpubDocument>(new EpubDocument());
+    if (!doc->zip_.open_file(path)) {
         if (error_out) *error_out = "Invalid EPUB/ZIP archive: " + path;
         return nullptr;
     }
 
     std::string container_xml;
-    if (!zip.read_entry("META-INF/container.xml", container_xml)) {
+    if (!doc->zip_.read_entry("META-INF/container.xml", container_xml)) {
         if (error_out) *error_out = "EPUB missing META-INF/container.xml";
         return nullptr;
     }
@@ -130,7 +129,7 @@ std::unique_ptr<EpubDocument> EpubDocument::open(const std::string& path, std::s
     }
 
     std::string opf_xml;
-    if (!zip.read_entry(cctx.opf_path, opf_xml)) {
+    if (!doc->zip_.read_entry(cctx.opf_path, opf_xml)) {
         if (error_out) *error_out = "EPUB missing OPF: " + cctx.opf_path;
         return nullptr;
     }
@@ -145,7 +144,6 @@ std::unique_ptr<EpubDocument> EpubDocument::open(const std::string& path, std::s
         XML_ParserFree(p);
     }
 
-    auto doc = std::unique_ptr<EpubDocument>(new EpubDocument());
     doc->meta_.format = "epub";
     doc->meta_.title = octx.title.empty() ? stem_from_path(path) : octx.title;
     doc->meta_.author = octx.author;
@@ -153,30 +151,47 @@ std::unique_ptr<EpubDocument> EpubDocument::open(const std::string& path, std::s
 
     const std::string base_dir = dir_of(ZipReader::normalize_path(cctx.opf_path));
 
-    int ch_num = 1;
+    // Lazy loading: store validated spine hrefs without parsing every chapter up-front.
     for (const auto& idref : octx.spine) {
         auto it = octx.manifest.find(idref);
         if (it == octx.manifest.end()) continue;
         std::string entry_path = ZipReader::normalize_path(base_dir + it->second.href);
-        std::string xhtml;
-        if (!zip.read_entry(entry_path, xhtml)) continue;
-
-        Chapter ch;
-        ch.href = entry_path;
-        std::string ch_title;
-        ch.blocks = parse_html_to_blocks(xhtml, &ch_title);
-        if (ch.blocks.empty()) continue;
-        ch.title = ch_title.empty() ? ("Chapter " + std::to_string(ch_num)) : ch_title;
-        doc->chapters_.push_back(std::move(ch));
-        ++ch_num;
+        if (doc->zip_.has_entry(entry_path)) {
+            doc->spine_hrefs_.push_back(std::move(entry_path));
+        }
     }
 
-    if (doc->chapters_.empty()) {
+    if (doc->spine_hrefs_.empty()) {
         if (error_out) *error_out = "EPUB contains no readable chapters";
         return nullptr;
     }
 
+    doc->chapters_.resize(doc->spine_hrefs_.size());
     return doc;
+}
+
+const Chapter& EpubDocument::chapter(std::size_t idx) const {
+    auto& slot = chapters_.at(idx);
+    if (!slot.has_value()) {
+        Chapter ch;
+        ch.href = spine_hrefs_.at(idx);
+        std::string xhtml;
+        if (zip_.read_entry(ch.href, xhtml)) {
+            std::string ch_title;
+            ch.blocks = parse_html_to_blocks(xhtml, &ch_title);
+            ch.title = ch_title.empty() ? ("Chapter " + std::to_string(idx + 1)) : ch_title;
+        } else {
+            ch.title = "Chapter " + std::to_string(idx + 1);
+        }
+        if (ch.blocks.empty()) {
+            Block blk;
+            blk.type = BlockType::Paragraph;
+            blk.spans.push_back({"(Empty section)", {}});
+            ch.blocks.push_back(std::move(blk));
+        }
+        slot = std::move(ch);
+    }
+    return *slot;
 }
 
 }  // namespace tome::doc

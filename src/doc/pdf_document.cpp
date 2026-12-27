@@ -290,8 +290,11 @@ std::unique_ptr<PdfDocument> PdfDocument::open(const std::string& path, std::str
     std::vector<Chapter> pages;
     std::size_t search = 0;
     int page_num = 1;
+    constexpr std::size_t kMaxStreamBytes = 512u * 1024u;
+    constexpr int kMaxExtractedPages = 250;
 
-    while ((search = raw.find("stream", search)) != std::string::npos) {
+    while (static_cast<int>(pages.size()) < kMaxExtractedPages &&
+           (search = raw.find("stream", search)) != std::string::npos) {
         // Ensure keyword boundary ("stream\n" or "stream\r\n")
         std::size_t header_start = raw.rfind("<<", search);
         std::string dict = (header_start != std::string::npos && search - header_start < 1024)
@@ -310,6 +313,17 @@ std::unique_ptr<PdfDocument> PdfDocument::open(const std::string& path, std::str
         std::size_t data_end = endstream;
         while (data_end > data_start && (raw[data_end - 1] == '\n' || raw[data_end - 1] == '\r')) {
             --data_end;
+        }
+
+        // Skip large binary/image/font streams to keep opening fast on E Ink hardware.
+        if (dict.find("/Subtype /Image") != std::string::npos ||
+            dict.find("/Subtype/Image") != std::string::npos ||
+            dict.find("/Subtype /Type1C") != std::string::npos ||
+            dict.find("/Subtype /CIDFontType0C") != std::string::npos ||
+            dict.find("/Subtype /OpenType") != std::string::npos ||
+            (data_end - data_start) > kMaxStreamBytes) {
+            search = endstream + 9;
+            continue;
         }
 
         std::string decoded;

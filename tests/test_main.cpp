@@ -608,6 +608,70 @@ void test_opds_client_offline() {
     fs::remove_all(dir);
 }
 
+void test_kobo_monza_touch_replay() {
+    // Exact raw Elan Touchscreen coordinates captured from real Kobo Libra Colour tome.log.
+    int x = 0, y = 0;
+
+    // Top-right [Settings] button tap
+    tome::hal::transform_kobo_monza_touch(1618, 162, 0, 1680, 0, 1264, 1264, 1680, 0, x, y);
+    CHECK(x >= 994 && x <= 1184);
+    CHECK(y >= 48 && y <= 122);
+
+    // Bottom-left [Prev] button tap
+    tome::hal::transform_kobo_monza_touch(91, 1104, 0, 1680, 0, 1264, 1264, 1680, 0, x, y);
+    CHECK(x >= 80 && x <= 280);
+    CHECK(y >= 1570 && y <= 1644);
+
+    // Bottom-right [Next] button tap
+    tome::hal::transform_kobo_monza_touch(75, 166, 0, 1680, 0, 1264, 1264, 1680, 0, x, y);
+    CHECK(x >= 984 && x <= 1184);
+    CHECK(y >= 1570 && y <= 1644);
+
+    // Book/folder row 2 tap (y in [426..554])
+    tome::hal::transform_kobo_monza_touch(1206, 299, 0, 1680, 0, 1264, 1264, 1680, 0, x, y);
+    CHECK(y >= 426 && y <= 554);
+
+    // Full end-to-end UI journey at real 1264x1680 resolution using transformed coordinates.
+    fs::path dir = make_temp_dir("replay");
+    fs::create_directories(dir / ".books" / "SciFi");
+    {
+        std::ofstream(dir / ".books" / "SciFi" / "dune_notes.txt")
+            << "Arrakis\n\nDesert planet typography test line repeated for pagination.\n\nSecond paragraph.";
+    }
+    tome::hal::mock::MockDisplay disp(1264, 1680, 300);
+    tome::hal::mock::MockInput input;
+    tome::hal::mock::MockFrontlight light;
+    tome::hal::mock::MockPowerWifi wifi;
+    tome::hal::mock::MockBluetooth bt;
+    tome::ui::AppConfig cfg;
+    cfg.library_dir = dir.string();
+    cfg.data_dir = (dir / "data").string();
+    tome::ui::App app(disp, input, light, wifi, bt, cfg);
+    CHECK(app.init());
+
+    // Tap [Settings] via real raw coordinates
+    tome::hal::transform_kobo_monza_touch(1618, 162, 0, 1680, 0, 1264, 1264, 1680, 0, x, y);
+    input.push_tap(x, y, 100);
+    tome::hal::InputEvent ev;
+    while (input.poll_event(ev, 0)) app.handle_event(ev);
+    CHECK(app.current_view() == tome::ui::AppView::Settings);
+
+    // Tap [Back] -> returns to Library
+    input.push_tap(1100, 85, 300);
+    while (input.poll_event(ev, 0)) app.handle_event(ev);
+    CHECK(app.current_view() == tome::ui::AppView::Library);
+
+    // Tap folder row 0 ("SciFi") -> tap book row 0 -> opens Reader
+    input.push_tap(300, 220, 500);
+    while (input.poll_event(ev, 0)) app.handle_event(ev);
+    CHECK(app.current_category() == "SciFi");
+    input.push_tap(300, 220, 700);
+    while (input.poll_event(ev, 0)) app.handle_event(ev);
+    CHECK(app.current_view() == tome::ui::AppView::Reader);
+
+    fs::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -617,6 +681,7 @@ int main() {
              test_hotspots_touch_lock_display_and_frontlight);
     run_test("sqlite_wifi_usbms_bluetooth", test_sqlite_wifi_usbms_bluetooth);
     run_test("opds_client_offline", test_opds_client_offline);
+    run_test("kobo_monza_touch_replay", test_kobo_monza_touch_replay);
 
     std::cout << "\nSummary: " << g_passed << " test groups passed, " << g_failed << " assertions failed.\n";
     return g_failed == 0 ? 0 : 1;

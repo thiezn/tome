@@ -163,34 +163,8 @@ void KoboInput::rescan_devices() {
 
 void KoboInput::transform_touch(int raw_x, int raw_y, const InputDevice& dev,
                                 int& out_x, int& out_y) const {
-    // Kobo Libra Colour (Elan Touchscreen raw x=[0..1680], y=[0..1264]):
-    // Portrait orientation mapping verified against live hardware taps in tome.log.
-    const int rx_span = std::max(1, dev.max_x - dev.min_x);
-    const int ry_span = std::max(1, dev.max_y - dev.min_y);
-    int scaled_x = std::clamp(((raw_x - dev.min_x) * (height_ - 1)) / rx_span, 0, height_ - 1);
-    int scaled_y = std::clamp(((raw_y - dev.min_y) * (width_ - 1)) / ry_span, 0, width_ - 1);
-
-    int nx = (width_ - 1) - scaled_y;
-    int ny = scaled_x;
-
-    switch (rotation_) {
-        case 90:
-            out_x = height_ - 1 - ny;
-            out_y = nx;
-            break;
-        case 180:
-            out_x = width_ - 1 - nx;
-            out_y = height_ - 1 - ny;
-            break;
-        case 270:
-            out_x = ny;
-            out_y = width_ - 1 - nx;
-            break;
-        default:
-            out_x = nx;
-            out_y = ny;
-            break;
-    }
+    transform_kobo_monza_touch(raw_x, raw_y, dev.min_x, dev.max_x, dev.min_y, dev.max_y,
+                               width_, height_, rotation_, out_x, out_y);
 }
 
 KeyCode KoboInput::map_physical_key(uint16_t code) const {

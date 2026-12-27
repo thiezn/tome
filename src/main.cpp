@@ -9,6 +9,7 @@
 #include "hal/mock/sdl_display.hpp"
 #endif
 
+#include <chrono>
 #include <csignal>
 #include <filesystem>
 #include <fstream>
@@ -30,7 +31,143 @@ void print_usage(const char* argv0) {
               << "  --sim                     Run SDL2 desktop simulator\n"
               << "  --headless                Run single headless render pass and exit\n"
               << "  --dump-screenshots <dir>  Render UI screenshots (PPM) and exit\n"
+              << "  --smoke-test <lib_dir>    Run automated UI & book-open smoke test and exit\n"
               << "  --version                 Print version and exit\n";
+}
+
+int run_smoke_test(const std::string& lib_dir) {
+    namespace fs = std::filesystem;
+    using Clock = std::chrono::steady_clock;
+
+    std::error_code ec;
+    fs::path tmp_data = fs::temp_directory_path() / "tome_smoketest_data";
+    fs::remove_all(tmp_data, ec);
+    fs::create_directories(tmp_data, ec);
+
+    tome::hal::mock::MockDisplay display;
+    tome::hal::mock::MockInput input;
+    tome::hal::mock::MockFrontlight light;
+    tome::hal::mock::MockPowerWifi wifi;
+    tome::hal::mock::MockBluetooth bt;
+
+    tome::ui::AppConfig cfg;
+    cfg.library_dir = lib_dir;
+    cfg.data_dir = tmp_data.string();
+
+    tome::ui::App app(display, input, light, wifi, bt, cfg);
+    auto t0 = Clock::now();
+    if (!app.init()) {
+        std::cerr << "[SMOKE FAIL] app.init() failed\n";
+        fs::remove_all(tmp_data, ec);
+        return 1;
+    }
+    auto init_ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+    std::cout << "[SMOKE] init OK in " << init_ms << " ms, categories="
+              << app.categories().size() << "\n";
+
+    auto tap = [&](int x, int y, uint64_t ts = 100) {
+        app.handle_event({tome::hal::InputEventType::TouchDown, x, y, 0,
+                          tome::hal::KeyCode::Unknown, 0, ts});
+        app.handle_event({tome::hal::InputEventType::TouchUp, x, y, 0,
+                          tome::hal::KeyCode::Unknown, 0, ts + 40});
+    };
+
+    // Verify top-level folder list.
+    app.render();
+    if (app.categories().empty()) {
+        std::cerr << "[SMOKE FAIL] no folders discovered in " << lib_dir << "\n";
+        fs::remove_all(tmp_data, ec);
+        return 2;
+    }
+
+    // Tap first folder row -> enter category.
+    tap(300, 220, 100);
+    if (app.current_category().empty()) {
+        std::cerr << "[SMOKE FAIL] tapping folder row did not enter category\n";
+        fs::remove_all(tmp_data, ec);
+        return 3;
+    }
+    std::cout << "[SMOKE] entered folder '" << app.current_category() << "'\n";
+
+    // Tap first book row -> open Reader view.
+    t0 = Clock::now();
+    tap(300, 220, 300);
+    auto open_ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+    if (app.current_view() != tome::ui::AppView::Reader) {
+        std::cerr << "[SMOKE FAIL] tapping book row did not open Reader\n";
+        fs::remove_all(tmp_data, ec);
+        return 4;
+    }
+    std::cout << "[SMOKE] opened first book in " << open_ms << " ms, pages="
+              << app.chapter_page_count() << "\n";
+
+    // Turn page forward & back, then open Settings (center tap).
+    app.next_page();
+    app.prev_page();
+    tap(632, 840, 600);
+    if (app.current_view() != tome::ui::AppView::Settings) {
+        std::cerr << "[SMOKE FAIL] center tap did not open Settings\n";
+        fs::remove_all(tmp_data, ec);
+        return 5;
+    }
+    // Toggle Theme (row 2), OPDS (row 1), Back, Open Library (row 0), Folders button.
+    tap(300, 175 + 2 * 110 + 40, 800);
+    tap(300, 175 + 1 * 110 + 40, 1000);
+    if (app.current_view() != tome::ui::AppView::Opds) {
+        std::cerr << "[SMOKE FAIL] Settings -> OPDS failed\n";
+        fs::remove_all(tmp_data, ec);
+        return 6;
+    }
+    tap(1120, 80, 1200);  // [Back]
+    tap(300, 175 + 0 * 110 + 40, 1400);  // Open Library
+    tap(900, 80, 1600);   // [Folders]
+    if (app.current_view() != tome::ui::AppView::Library || !app.current_category().empty()) {
+        std::cerr << "[SMOKE FAIL] return to Folders failed\n";
+        fs::remove_all(tmp_data, ec);
+        return 7;
+    }
+
+    // Power button standby enter & wake.
+    app.handle_event({tome::hal::InputEventType::KeyPress, 0, 0, 0,
+                      tome::hal::KeyCode::Power, 116, 2000});
+    app.handle_event({tome::hal::InputEventType::KeyRelease, 0, 0, 0,
+                      tome::hal::KeyCode::Power, 116, 2120});
+    if (!app.is_sleeping()) {
+        std::cerr << "[SMOKE FAIL] power short-press did not enter standby\n";
+        fs::remove_all(tmp_data, ec);
+        return 8;
+    }
+    app.handle_event({tome::hal::InputEventType::KeyPress, 0, 0, 0,
+                      tome::hal::KeyCode::Power, 116, 2500});
+    app.handle_event({tome::hal::InputEventType::KeyRelease, 0, 0, 0,
+                      tome::hal::KeyCode::Power, 116, 2600});
+    if (app.is_sleeping()) {
+        std::cerr << "[SMOKE FAIL] second power press did not wake\n";
+        fs::remove_all(tmp_data, ec);
+        return 9;
+    }
+
+    // Time opening up to 5 real books across folders.
+    auto all_books = app.database().list_books();
+    std::size_t tested = 0;
+    for (const auto& b : all_books) {
+        if (tested >= 5) break;
+        t0 = Clock::now();
+        bool ok = app.open_book(b.path);
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+        std::cout << "[SMOKE] book[" << tested << "] (" << b.format << ") "
+                  << (ok ? "OK" : "FAIL") << " in " << ms << " ms: " << b.title << "\n";
+        if (!ok) {
+            fs::remove_all(tmp_data, ec);
+            return 10;
+        }
+        app.render();
+        ++tested;
+    }
+
+    fs::remove_all(tmp_data, ec);
+    std::cout << "[SMOKE PASS] UI journey + " << tested << " books passed cleanly!\n";
+    return 0;
 }
 
 int dump_screenshots(const std::string& out_dir_str) {
@@ -143,6 +280,7 @@ int main(int argc, char** argv) {
     bool headless = false;
     int rotation = 0;
     std::string screenshot_dir;
+    std::string smoke_dir;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -162,11 +300,17 @@ int main(int argc, char** argv) {
             rotation = std::stoi(argv[++i]);
         } else if (arg == "--dump-screenshots" && i + 1 < argc) {
             screenshot_dir = argv[++i];
+        } else if (arg == "--smoke-test" && i + 1 < argc) {
+            smoke_dir = argv[++i];
         } else if (arg == "--sim") {
             use_sim = true;
         } else if (arg == "--headless") {
             headless = true;
         }
+    }
+
+    if (!smoke_dir.empty()) {
+        return run_smoke_test(smoke_dir);
     }
 
     if (!screenshot_dir.empty()) {
