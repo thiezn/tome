@@ -54,37 +54,107 @@ public:
     virtual void rescan_devices() = 0;
 
     virtual void set_rotation(int degrees) { (void)degrees; }
+    virtual void set_fb_rotate(int fb_rotate) { (void)fb_rotate; }
 };
 
-// Shared portrait touch coordinate transform for Kobo Libra Colour (Elan Touchscreen, rotate=1).
-// Verified against real tome.log taps: raw_x in [0..1680] runs bottom->top, raw_y in [0..1264] runs right->left.
+// Shared logical -> physical framebuffer coordinate mapping for Kobo displays.
+// Used by KoboDisplay and CTest to algebraically verify touch/display bijection.
+inline void map_logical_to_physical_coords(int lx, int ly,
+                                           int phys_w, int phys_h,
+                                           int app_rotation,
+                                           int& px, int& py) {
+    int r = ((app_rotation % 360) + 360) % 360;
+    switch (r) {
+        case 90:
+            px = ly;
+            py = phys_h - 1 - lx;
+            break;
+        case 180:
+            px = phys_w - 1 - lx;
+            py = phys_h - 1 - ly;
+            break;
+        case 270:
+            px = phys_w - 1 - ly;
+            py = lx;
+            break;
+        default:
+            px = lx;
+            py = ly;
+            break;
+    }
+}
+
+// Shared touch coordinate transform for Kobo Libra Colour (Elan Touchscreen, raw x=[0..1680], y=[0..1264]).
+// Verified against real tome.log taps for both fb_rotate=1 (17:38:15) and fb_rotate=3 (21:04:57).
+// First maps raw sensor coordinates -> physical framebuffer coordinates (phys_w x phys_h) using kernel
+// vinfo.rotate (fb_rotate: 0,1,2,3), then applies Tome's software app_rotation as the exact inverse of
+// map_logical_to_physical_coords().
 inline void transform_kobo_monza_touch(int raw_x, int raw_y,
                                        int min_x, int max_x,
                                        int min_y, int max_y,
                                        int width, int height,
-                                       int rotation,
-                                       int& out_x, int& out_y) {
+                                       int app_rotation,
+                                       int& out_x, int& out_y,
+                                       int fb_rotate = 1) {
     const int rx_span = (max_x > min_x) ? (max_x - min_x) : 1;
     const int ry_span = (max_y > min_y) ? (max_y - min_y) : 1;
     auto clamp_i = [](int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); };
-    int scaled_x = clamp_i(((raw_x - min_x) * (height - 1)) / rx_span, 0, height - 1);
-    int scaled_y = clamp_i(((raw_y - min_y) * (width - 1)) / ry_span, 0, width - 1);
 
-    int nx = (width - 1) - scaled_y;
-    int ny = (height - 1) - scaled_x;
+    int ar = ((app_rotation % 360) + 360) % 360;
+    int phys_w = (ar == 90 || ar == 270) ? height : width;
+    int phys_h = (ar == 90 || ar == 270) ? width : height;
 
-    switch (rotation % 360) {
+    int nx = 0;
+    int ny = 0;
+    switch (fb_rotate & 3) {
+        case 0: {
+            // Landscape 0° (phys_w=1680, phys_h=1264)
+            int sx = clamp_i(((raw_x - min_x) * (phys_w - 1)) / rx_span, 0, phys_w - 1);
+            int sy = clamp_i(((raw_y - min_y) * (phys_h - 1)) / ry_span, 0, phys_h - 1);
+            nx = sx;
+            ny = (phys_h - 1) - sy;
+            break;
+        }
+        case 2: {
+            // Landscape 180° (phys_w=1680, phys_h=1264)
+            int sx = clamp_i(((raw_x - min_x) * (phys_w - 1)) / rx_span, 0, phys_w - 1);
+            int sy = clamp_i(((raw_y - min_y) * (phys_h - 1)) / ry_span, 0, phys_h - 1);
+            nx = (phys_w - 1) - sx;
+            ny = sy;
+            break;
+        }
+        case 3: {
+            // Portrait CCW (180° opposite of fb_rotate=1, verified against 21:04:57 tome.log)
+            int sx = clamp_i(((raw_x - min_x) * (phys_h - 1)) / rx_span, 0, phys_h - 1);
+            int sy = clamp_i(((raw_y - min_y) * (phys_w - 1)) / ry_span, 0, phys_w - 1);
+            nx = sy;
+            ny = sx;
+            break;
+        }
+        case 1:
+        default: {
+            // Portrait CW (verified against 17:38:15 tome.log)
+            int sx = clamp_i(((raw_x - min_x) * (phys_h - 1)) / rx_span, 0, phys_h - 1);
+            int sy = clamp_i(((raw_y - min_y) * (phys_w - 1)) / ry_span, 0, phys_w - 1);
+            nx = (phys_w - 1) - sy;
+            ny = (phys_h - 1) - sx;
+            break;
+        }
+    }
+
+    // Apply exact inverse of map_logical_to_physical_coords().
+    switch (ar) {
         case 90:
-            out_x = height - 1 - ny;
+            out_x = (phys_h - 1) - ny;
             out_y = nx;
             break;
         case 180:
-            out_x = width - 1 - nx;
-            out_y = height - 1 - ny;
+            out_x = (phys_w - 1) - nx;
+            out_y = (phys_h - 1) - ny;
             break;
         case 270:
             out_x = ny;
-            out_y = width - 1 - nx;
+            out_y = (phys_w - 1) - nx;
             break;
         default:
             out_x = nx;

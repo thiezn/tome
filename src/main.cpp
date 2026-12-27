@@ -397,6 +397,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     tome::hal::kobo::KoboInput input(display.width(), display.height(), rotation);
+    input.set_fb_rotate(display.fb_rotate());
     input.init();
     tome::hal::kobo::KoboFrontlight light;
     tome::hal::kobo::KoboPowerWifi wifi(cfg.wifi_idle_timeout_sec);

@@ -141,10 +141,10 @@ void KoboInput::open_device(const std::string& path) {
     }
 
     std::fprintf(stderr,
-                 "[KoboInput] opened %s name='%s' touch=%d bt=%d x=[%d..%d] y=[%d..%d] tid=%d btn_touch=%d\n",
+                 "[KoboInput] opened %s name='%s' touch=%d bt=%d x=[%d..%d] y=[%d..%d] tid=%d btn_touch=%d fb_rotate=%d\n",
                  dev.path.c_str(), dev.name.c_str(), dev.is_touch ? 1 : 0, dev.is_bt_hid ? 1 : 0,
                  dev.min_x, dev.max_x, dev.min_y, dev.max_y,
-                 dev.uses_tracking_id ? 1 : 0, dev.uses_btn_touch ? 1 : 0);
+                 dev.uses_tracking_id ? 1 : 0, dev.uses_btn_touch ? 1 : 0, fb_rotate_);
 
     devices_.push_back(std::move(dev));
 }
@@ -164,7 +164,7 @@ void KoboInput::rescan_devices() {
 void KoboInput::transform_touch(int raw_x, int raw_y, const InputDevice& dev,
                                 int& out_x, int& out_y) const {
     transform_kobo_monza_touch(raw_x, raw_y, dev.min_x, dev.max_x, dev.min_y, dev.max_y,
-                               width_, height_, rotation_, out_x, out_y);
+                               width_, height_, rotation_, out_x, out_y, fb_rotate_);
 }
 
 KeyCode KoboInput::map_physical_key(uint16_t code) const {

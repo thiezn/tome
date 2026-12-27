@@ -35,6 +35,8 @@ public:
 
     int rotation() const override { return rotation_; }
     void set_rotation(int degrees) override;
+    int fb_rotate() const override { return fb_rotate_; }
+    void on_resume() override;
 
     int full_refresh_interval() const override { return full_refresh_interval_; }
     void set_full_refresh_interval(int turns) override {
@@ -67,6 +69,7 @@ private:
     int dpi_ = kKoboLibraColourDpi;
     bool dark_mode_ = false;
     int rotation_ = 0;
+    int fb_rotate_ = 1;
     int full_refresh_interval_ = 8;
     uint32_t update_marker_ = 1;
     uint32_t last_submitted_marker_ = 0;
@@ -87,6 +90,7 @@ public:
         int r = ((degrees % 360) + 360) % 360;
         rotation_ = (r == 90 || r == 180 || r == 270) ? r : 0;
     }
+    void set_fb_rotate(int fb_rotate) override { fb_rotate_ = fb_rotate & 3; }
 
 private:
     struct InputDevice {
@@ -122,6 +126,7 @@ private:
     int width_;
     int height_;
     int rotation_;
+    int fb_rotate_ = 1;
     int epoll_fd_ = -1;
     int inotify_fd_ = -1;
     std::vector<InputDevice> devices_;

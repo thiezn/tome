@@ -38,6 +38,8 @@ public:
 
     void clear(uint8_t gray) override;
     void flush(const Rect& region, RefreshMode mode) override;
+    void on_resume() override { ++resume_count_; }
+    int resume_count() const { return resume_count_; }
 
     RefreshStats refresh_stats() const override { return stats_; }
 
@@ -55,6 +57,7 @@ protected:
     bool dark_mode_ = false;
     int rotation_ = 0;
     int full_refresh_interval_ = 8;
+    int resume_count_ = 0;
     std::vector<uint32_t> buffer_;
     std::vector<uint32_t> presented_;
     RefreshStats stats_{};
@@ -135,9 +138,10 @@ public:
     bool should_exit_to_nickel() const override { return exit_to_nickel_; }
     bool should_reboot() const override { return reboot_; }
     bool should_power_off() const override { return power_off_; }
+    void set_simulate_hw_suspend(bool on) { simulate_hw_suspend_ = on; }
     bool suspend_to_ram() override {
         ++suspend_count_;
-        return false;
+        return simulate_hw_suspend_;
     }
 
     int suspend_count() const { return suspend_count_; }
@@ -163,6 +167,7 @@ private:
     bool exit_to_nickel_ = false;
     bool reboot_ = false;
     bool power_off_ = false;
+    bool simulate_hw_suspend_ = false;
     int suspend_count_ = 0;
 };
 

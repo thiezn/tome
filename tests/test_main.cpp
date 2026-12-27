@@ -1068,6 +1068,158 @@ void test_custom_fonts_status_bar_and_rotation() {
     fs::remove_all(dir);
 }
 
+void test_rotation_and_touch_bijection() {
+    // 1. Replay real tome.log Elan Touchscreen coordinates for BOTH fb_rotate=1 and fb_rotate=3.
+    int x = 0, y = 0;
+
+    // fb_rotate=1 (17:38:15 run): top-right Settings tap raw=(1618, 162) -> (~1101, ~61)
+    tome::hal::transform_kobo_monza_touch(1618, 162, 0, 1680, 0, 1264, 1264, 1680, 0, x, y, 1);
+    CHECK(x >= 994 && x <= 1184);
+    CHECK(y >= 48 && y <= 122);
+
+    // fb_rotate=1: folder row tap raw=(1189, 400) -> (~863, ~490)
+    tome::hal::transform_kobo_monza_touch(1189, 400, 0, 1680, 0, 1264, 1264, 1680, 0, x, y, 1);
+    CHECK(x >= 800 && x <= 920);
+    CHECK(y >= 450 && y <= 530);
+
+    // fb_rotate=3 (21:04:57 run): 180° opposite of fb_rotate=1 for the exact same raw tap!
+    int x1 = 0, y1 = 0, x3 = 0, y3 = 0;
+    tome::hal::transform_kobo_monza_touch(1601, 180, 0, 1680, 0, 1264, 1264, 1680, 0, x1, y1, 1);
+    tome::hal::transform_kobo_monza_touch(1601, 180, 0, 1680, 0, 1264, 1264, 1680, 0, x3, y3, 3);
+    CHECK(x1 + x3 == 1263);
+    CHECK(y1 + y3 == 1679);
+
+    // 2. Algebraically verify bijection for all 4 fb_rotate x 4 app_rotation = 16 combinations!
+    const int app_rots[4] = {0, 90, 180, 270};
+    for (int fb_rot = 0; fb_rot < 4; ++fb_rot) {
+        const int phys_w = (fb_rot == 0 || fb_rot == 2) ? 1680 : 1264;
+        const int phys_h = (fb_rot == 0 || fb_rot == 2) ? 1264 : 1680;
+        for (int ar : app_rots) {
+            const int log_w = (ar == 90 || ar == 270) ? phys_h : phys_w;
+            const int log_h = (ar == 90 || ar == 270) ? phys_w : phys_h;
+
+            const int samples[4][2] = {
+                {100, 120},
+                {log_w - 101, 120},
+                {100, log_h - 121},
+                {log_w / 2, log_h / 2},
+            };
+            for (const auto& s : samples) {
+                int lx = s[0], ly = s[1];
+                int px = 0, py = 0;
+                tome::hal::map_logical_to_physical_coords(lx, ly, phys_w, phys_h, ar, px, py);
+
+                // Invert physical FB coords back to Elan raw coords for this fb_rotate
+                int raw_x = 0, raw_y = 0;
+                switch (fb_rot) {
+                    case 0:
+                        raw_x = px;
+                        raw_y = (phys_h - 1) - py;
+                        break;
+                    case 2:
+                        raw_x = (phys_w - 1) - px;
+                        raw_y = py;
+                        break;
+                    case 3:
+                        raw_x = py;
+                        raw_y = px;
+                        break;
+                    case 1:
+                    default:
+                        raw_x = (phys_h - 1) - py;
+                        raw_y = (phys_w - 1) - px;
+                        break;
+                }
+
+                int out_x = 0, out_y = 0;
+                tome::hal::transform_kobo_monza_touch(raw_x, raw_y, 0, 1680, 0, 1264,
+                                                      log_w, log_h, ar, out_x, out_y, fb_rot);
+                CHECK(std::abs(out_x - lx) <= 1);
+                CHECK(std::abs(out_y - ly) <= 1);
+            }
+        }
+    }
+}
+
+void test_standby_resume_debounce_and_cleanup() {
+    fs::path dir = make_temp_dir("resume");
+    fs::path book = dir / "book.txt";
+    { std::ofstream(book) << "Standby resume test book content."; }
+
+    tome::hal::mock::MockDisplay disp(1264, 1680, 300);
+    tome::hal::mock::MockInput input;
+    tome::hal::mock::MockFrontlight light;
+    tome::hal::mock::MockPowerWifi wifi;
+    tome::hal::mock::MockBluetooth bt;
+    wifi.set_simulate_hw_suspend(true);
+
+    tome::ui::AppConfig cfg;
+    cfg.library_dir = dir.string();
+    cfg.data_dir = (dir / "data").string();
+    cfg.initial_book = book.string();
+
+    tome::ui::App app(disp, input, light, wifi, bt, cfg);
+    CHECK(app.init());
+    app.render();
+
+    int full_before = static_cast<int>(disp.refresh_stats().full_refreshes);
+    int b0 = light.brightness();
+
+    // Short press Power -> enters standby, suspends, resumes immediately, calls on_resume, forces FullCleanup.
+    app.handle_event({tome::hal::InputEventType::KeyPress, 0, 0, 0,
+                      tome::hal::KeyCode::Power, 116, 1000});
+    app.handle_event({tome::hal::InputEventType::KeyRelease, 0, 0, 0,
+                      tome::hal::KeyCode::Power, 116, 1100});
+    CHECK(app.is_sleeping() == false);
+    CHECK(disp.resume_count() == 1);
+    CHECK(wifi.suspend_count() == 1);
+    CHECK(light.brightness() == b0);
+    CHECK(static_cast<int>(disp.refresh_stats().full_refreshes) >= full_before + 2);  // sleep + wake
+
+    // Immediately inject a stale wakeup Power press/release with a wall-clock timestamp +10s later!
+    // Must be debounced by monotonic clock so Tome does NOT double-sleep.
+    app.handle_event({tome::hal::InputEventType::KeyPress, 0, 0, 0,
+                      tome::hal::KeyCode::Power, 116, 11000});
+    app.handle_event({tome::hal::InputEventType::KeyRelease, 0, 0, 0,
+                      tome::hal::KeyCode::Power, 116, 11100});
+    CHECK(app.is_sleeping() == false);
+    CHECK(wifi.suspend_count() == 1);
+
+    fs::remove_all(dir);
+}
+
+void test_settings_hitboxes_all_tabs() {
+    fs::path dir = make_temp_dir("set_tabs");
+    fs::path book = dir / "book.txt";
+    { std::ofstream(book) << "Settings tab hitbox verification text."; }
+
+    tome::hal::mock::MockDisplay disp(1264, 1680, 300);
+    tome::hal::mock::MockInput input;
+    tome::hal::mock::MockFrontlight light;
+    tome::hal::mock::MockPowerWifi wifi;
+    tome::hal::mock::MockBluetooth bt;
+    tome::ui::AppConfig cfg;
+    cfg.library_dir = dir.string();
+    cfg.data_dir = (dir / "data").string();
+    cfg.initial_book = book.string();
+
+    tome::ui::App app(disp, input, light, wifi, bt, cfg);
+    CHECK(app.init());
+    app.set_view(tome::ui::AppView::Settings);
+    app.settings_view().open(tome::ui::SettingsTab::Display);
+
+    CHECK(tap_settings_tag(app, input, "tab_connectivity", 100));
+    CHECK(app.settings_view().current_route() == tome::ui::SettingsRoute::Connectivity);
+    CHECK(tap_settings_tag(app, input, "conn_ssh", 200));
+    CHECK(app.settings_view().current_route() == tome::ui::SettingsRoute::SshDaemon);
+    CHECK(tap_settings_tag(app, input, "tab_interface", 300));
+    CHECK(app.settings_view().current_route() == tome::ui::SettingsRoute::Interface);
+    CHECK(tap_settings_tag(app, input, "topbar_library", 400));
+    CHECK(app.current_view() == tome::ui::AppView::Library);
+
+    fs::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -1083,6 +1235,9 @@ int main() {
     run_test("settings_connectivity_and_ssh", test_settings_connectivity_and_ssh);
     run_test("settings_interface_hotspots", test_settings_interface_hotspots);
     run_test("custom_fonts_status_bar_and_rotation", test_custom_fonts_status_bar_and_rotation);
+    run_test("rotation_and_touch_bijection", test_rotation_and_touch_bijection);
+    run_test("standby_resume_debounce_and_cleanup", test_standby_resume_debounce_and_cleanup);
+    run_test("settings_hitboxes_all_tabs", test_settings_hitboxes_all_tabs);
 
     std::cout << "\nSummary: " << g_passed << " test groups passed, " << g_failed << " assertions failed.\n";
     return g_failed == 0 ? 0 : 1;

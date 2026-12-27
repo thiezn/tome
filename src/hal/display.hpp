@@ -24,6 +24,12 @@ public:
     virtual int rotation() const { return 0; }
     virtual void set_rotation(int degrees) { (void)degrees; }
 
+    // Kernel framebuffer rotation (Linux fb_var_screeninfo.rotate: 0..3).
+    virtual int fb_rotate() const { return 1; }
+
+    // Called after waking from hardware suspend or software standby.
+    virtual void on_resume() {}
+
     virtual int full_refresh_interval() const = 0;
     virtual void set_full_refresh_interval(int turns) = 0;
 

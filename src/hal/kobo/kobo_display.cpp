@@ -123,6 +123,7 @@ bool KoboDisplay::init() {
     bpp_ = vinfo.bits_per_pixel;
     line_length_ = finfo.line_length;
     fb_size_ = finfo.smem_len;
+    fb_rotate_ = static_cast<int>(vinfo.rotate & 3);
     is_hwtcon_ = (std::strstr(finfo.id, "hwtcon") != nullptr);
 
     // Use active visible framebuffer slice if valid.
@@ -178,28 +179,22 @@ void KoboDisplay::set_rotation(int degrees) {
     }
 }
 
-void KoboDisplay::map_logical_to_physical(int lx, int ly, int& px, int& py) const {
-    switch (rotation_) {
-        case 90:
-            // Exact inverse of touch transform: out_x = H - 1 - ny, out_y = nx
-            px = ly;
-            py = phys_height_ - 1 - lx;
-            break;
-        case 180:
-            // Exact inverse of touch transform: out_x = W - 1 - nx, out_y = H - 1 - ny
-            px = phys_width_ - 1 - lx;
-            py = phys_height_ - 1 - ly;
-            break;
-        case 270:
-            // Exact inverse of touch transform: out_x = ny, out_y = W - 1 - nx
-            px = phys_width_ - 1 - ly;
-            py = lx;
-            break;
-        default:
-            px = lx;
-            py = ly;
-            break;
+void KoboDisplay::on_resume() {
+    last_submitted_marker_ = 0;
+    ioctl_error_logged_ = false;
+    if (is_hwtcon_) {
+        // Re-enable MT8113 EPD power rail (fiti) after kernel suspend/resume.
+        std::ofstream cmd("/proc/hwtcon/cmd");
+        if (cmd) {
+            cmd << "fiti_power 1\n";
+        }
+        usleep(150000);
     }
+    std::fprintf(stderr, "[KoboDisplay] on_resume complete (fiti_power=1, marker reset)\n");
+}
+
+void KoboDisplay::map_logical_to_physical(int lx, int ly, int& px, int& py) const {
+    map_logical_to_physical_coords(lx, ly, phys_width_, phys_height_, rotation_, px, py);
 }
 
 Rect KoboDisplay::logical_rect_to_physical(const Rect& r) const {

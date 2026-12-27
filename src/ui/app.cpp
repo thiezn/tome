@@ -767,13 +767,21 @@ void App::toggle_standby() {
         // Attempt hardware suspend-to-RAM when on battery (MT8113 skips while charging).
         if (power_wifi_.suspend_to_ram()) {
             sleeping_ = false;
+            hal::InputEvent junk;
+            while (input_.poll_event(junk, 0)) {}
+            gestures_.reset_state();
+            ignore_power_until_ms_ = monotonic_ms() + 800;
+            display_.on_resume();
             frontlight_.set_brightness(saved_brightness_);
-            ignore_power_until_ms_ = last_now_ms_ + 600;
+            last_rendered_view_ = AppView::Usbms;  // force FullCleanup on wake
             render();
         }
     } else {
         sleeping_ = false;
+        gestures_.reset_state();
+        display_.on_resume();
         frontlight_.set_brightness(saved_brightness_);
+        last_rendered_view_ = AppView::Usbms;  // force FullCleanup on wake
         render();
     }
 }
@@ -811,8 +819,7 @@ void App::handle_event(const hal::InputEvent& ev) {
     last_now_ms_ = ev.timestamp_ms > 0 ? ev.timestamp_ms : last_now_ms_;
 
     // Debounce immediate power-button echo right after waking from hardware suspend.
-    if (ev.key == hal::KeyCode::Power && ev.timestamp_ms > 0 &&
-        ev.timestamp_ms < ignore_power_until_ms_) {
+    if (ev.key == hal::KeyCode::Power && monotonic_ms() < ignore_power_until_ms_) {
         return;
     }
 
@@ -995,7 +1002,10 @@ void App::handle_event(const hal::InputEvent& ev) {
                 return;
             }
             if (view_ == AppView::Settings) {
-                if (settings_view_->handle_tap(act.x, act.y, w, h)) {
+                bool handled = settings_view_->handle_tap(act.x, act.y, w, h);
+                std::fprintf(stderr, "[Tome] Settings tap (%d,%d) handled=%d\n",
+                             act.x, act.y, handled ? 1 : 0);
+                if (handled) {
                     render();
                 }
                 return;
