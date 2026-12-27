@@ -101,25 +101,40 @@ int run_smoke_test(const std::string& lib_dir) {
     std::cout << "[SMOKE] opened first book in " << open_ms << " ms, pages="
               << app.chapter_page_count() << "\n";
 
-    // Turn page forward & back, then open Settings (center tap).
+    // Turn page forward & back, then open Settings (top 15% activation zone).
     app.next_page();
     app.prev_page();
-    tap(632, 840, 600);
+    tap(632, 100, 600);
     if (app.current_view() != tome::ui::AppView::Settings) {
-        std::cerr << "[SMOKE FAIL] center tap did not open Settings\n";
+        std::cerr << "[SMOKE FAIL] top 15% tap did not open Settings\n";
         fs::remove_all(tmp_data, ec);
         return 5;
     }
-    // Toggle Theme (row 2), OPDS (row 1), Back, Open Library (row 0), Folders button.
-    tap(300, 175 + 2 * 110 + 40, 800);
-    tap(300, 175 + 1 * 110 + 40, 1000);
-    if (app.current_view() != tome::ui::AppView::Opds) {
-        std::cerr << "[SMOKE FAIL] Settings -> OPDS failed\n";
+    app.render();
+    // Switch to Connectivity -> Book Sync API -> OPDS Catalogs
+    auto tap_tag = [&](const std::string& tag, uint64_t ts) {
+        app.render();
+        const auto* r = app.settings_view().find_hit_tag(tag);
+        if (!r) return false;
+        tap(r->x + r->w / 2, r->y + r->h / 2, ts);
+        return true;
+    };
+    if (!tap_tag("tab_connectivity", 800) || !tap_tag("conn_sync", 900) || !tap_tag("sync_opds", 1000)) {
+        std::cerr << "[SMOKE FAIL] Settings -> Book Sync -> OPDS failed\n";
         fs::remove_all(tmp_data, ec);
         return 6;
     }
-    tap(1120, 80, 1200);  // [Back]
-    tap(300, 175 + 0 * 110 + 40, 1400);  // Open Library
+    if (app.current_view() != tome::ui::AppView::Opds) {
+        std::cerr << "[SMOKE FAIL] OPDS view not opened\n";
+        fs::remove_all(tmp_data, ec);
+        return 6;
+    }
+    tap(1120, 80, 1200);  // [Back] -> Settings
+    if (!tap_tag("topbar_library", 1400)) {
+        std::cerr << "[SMOKE FAIL] topbar Library button failed\n";
+        fs::remove_all(tmp_data, ec);
+        return 7;
+    }
     tap(900, 80, 1600);   // [Folders]
     if (app.current_view() != tome::ui::AppView::Library || !app.current_category().empty()) {
         std::cerr << "[SMOKE FAIL] return to Folders failed\n";
@@ -252,20 +267,37 @@ int dump_screenshots(const std::string& out_dir_str) {
     app.render();
     display.save_ppm((out_dir / "03_reader_dark.ppm").string());
 
-    // 4. Settings View (restore Light Mode for crisp readability)
+    // 4. Settings Overlay - Display Tab
     app.toggle_dark_mode();
     app.tick(10000);
     app.set_view(tome::ui::AppView::Settings);
+    app.settings_view().open(tome::ui::SettingsTab::Display);
     app.render();
-    display.save_ppm((out_dir / "04_settings.ppm").string());
+    display.save_ppm((out_dir / "04_settings_display.ppm").string());
 
-    // 5. OPDS Catalogs View
+    // 5. Settings Overlay - Connectivity Tab
+    app.settings_view().open(tome::ui::SettingsTab::Connectivity);
+    app.render();
+    display.save_ppm((out_dir / "05_settings_connectivity.ppm").string());
+
+    // 6. Settings Overlay - 8BitDo Micro Configurator
+    app.settings_view().push_route(tome::ui::SettingsRoute::Bluetooth, "Bluetooth");
+    app.settings_view().push_route(tome::ui::SettingsRoute::BluetoothController, "8BitDo Micro");
+    app.render();
+    display.save_ppm((out_dir / "06_settings_8bitdo.ppm").string());
+
+    // 7. Settings Overlay - Interface Corner Hotspots
+    app.settings_view().open(tome::ui::SettingsTab::Interface);
+    app.render();
+    display.save_ppm((out_dir / "07_settings_interface.ppm").string());
+
+    // 8. OPDS Catalogs View
     app.set_view(tome::ui::AppView::Opds);
     app.render();
-    display.save_ppm((out_dir / "05_opds.ppm").string());
+    display.save_ppm((out_dir / "08_opds.ppm").string());
 
     fs::remove_all(tmp_lib, ec);
-    std::cout << "Saved 5 screenshots to " << out_dir << "\n";
+    std::cout << "Saved 8 screenshots to " << out_dir << "\n";
     return 0;
 }
 
@@ -366,7 +398,8 @@ int main(int argc, char** argv) {
     tome::hal::kobo::KoboFrontlight light;
     tome::hal::kobo::KoboPowerWifi wifi(cfg.wifi_idle_timeout_sec);
     tome::hal::kobo::KoboBluetooth bt;
-    tome::ui::App app(display, input, light, wifi, bt, cfg);
+    tome::hal::kobo::KoboSshService ssh;
+    tome::ui::App app(display, input, light, wifi, bt, cfg, &ssh);
     if (!app.init()) {
         std::cerr << "Failed to initialize Tome\n";
         return 1;

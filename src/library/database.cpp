@@ -155,6 +155,23 @@ bool Database::init_schema() {
             username TEXT NOT NULL DEFAULT '',
             password TEXT NOT NULL DEFAULT ''
         );
+
+        CREATE TABLE IF NOT EXISTS saved_wifi (
+            ssid TEXT PRIMARY KEY,
+            psk TEXT NOT NULL DEFAULT '',
+            last_connected_at INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS bookmarks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            book_id INTEGER NOT NULL,
+            chapter_idx INTEGER NOT NULL,
+            page_idx INTEGER NOT NULL,
+            label TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            UNIQUE(book_id, chapter_idx, page_idx),
+            FOREIGN KEY(book_id) REFERENCES books(id) ON DELETE CASCADE
+        );
     )SQL";
     bool ok = exec(schema);
     // Safe migration for existing databases created before folder categorization.
@@ -575,6 +592,149 @@ bool Database::delete_opds_catalog(int64_t id) {
     int rc = sqlite3_step(st);
     sqlite3_finalize(st);
     return rc == SQLITE_DONE;
+}
+
+bool Database::save_wifi_network(const std::string& ssid, const std::string& psk) {
+    if (!db_ || ssid.empty()) return false;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql = R"SQL(
+        INSERT INTO saved_wifi(ssid, psk, last_connected_at) VALUES(?, ?, ?)
+        ON CONFLICT(ssid) DO UPDATE SET
+            psk=excluded.psk,
+            last_connected_at=excluded.last_connected_at;
+    )SQL";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_text(st, 1, ssid.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, psk.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 3, now_epoch());
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE;
+}
+
+std::vector<SavedWifiNetwork> Database::list_saved_wifi() const {
+    std::vector<SavedWifiNetwork> out;
+    if (!db_) return out;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql =
+        "SELECT ssid, psk, last_connected_at FROM saved_wifi ORDER BY last_connected_at DESC, ssid ASC;";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return out;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        SavedWifiNetwork n;
+        n.ssid = col_text(st, 0);
+        n.psk = col_text(st, 1);
+        n.last_connected_at = sqlite3_column_int64(st, 2);
+        out.push_back(std::move(n));
+    }
+    sqlite3_finalize(st);
+    return out;
+}
+
+bool Database::get_wifi_psk(const std::string& ssid, std::string& out_psk) const {
+    if (!db_ || ssid.empty()) return false;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql = "SELECT psk FROM saved_wifi WHERE ssid = ?;";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_text(st, 1, ssid.c_str(), -1, SQLITE_TRANSIENT);
+    bool found = false;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        out_psk = col_text(st, 0);
+        found = true;
+    }
+    sqlite3_finalize(st);
+    return found;
+}
+
+bool Database::forget_wifi_network(const std::string& ssid) {
+    if (!db_ || ssid.empty()) return false;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql = "DELETE FROM saved_wifi WHERE ssid = ?;";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_text(st, 1, ssid.c_str(), -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE;
+}
+
+bool Database::add_bookmark(int64_t book_id, std::size_t chapter_idx, std::size_t page_idx,
+                            const std::string& label) {
+    if (!db_ || book_id <= 0) return false;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql = R"SQL(
+        INSERT INTO bookmarks(book_id, chapter_idx, page_idx, label, created_at)
+        VALUES(?, ?, ?, ?, ?)
+        ON CONFLICT(book_id, chapter_idx, page_idx) DO UPDATE SET
+            label=excluded.label,
+            created_at=excluded.created_at;
+    )SQL";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_int64(st, 1, book_id);
+    sqlite3_bind_int64(st, 2, static_cast<int64_t>(chapter_idx));
+    sqlite3_bind_int64(st, 3, static_cast<int64_t>(page_idx));
+    sqlite3_bind_text(st, 4, label.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 5, now_epoch());
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE;
+}
+
+bool Database::remove_bookmark(int64_t book_id, std::size_t chapter_idx, std::size_t page_idx) {
+    if (!db_ || book_id <= 0) return false;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql =
+        "DELETE FROM bookmarks WHERE book_id = ? AND chapter_idx = ? AND page_idx = ?;";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_int64(st, 1, book_id);
+    sqlite3_bind_int64(st, 2, static_cast<int64_t>(chapter_idx));
+    sqlite3_bind_int64(st, 3, static_cast<int64_t>(page_idx));
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE;
+}
+
+bool Database::has_bookmark(int64_t book_id, std::size_t chapter_idx, std::size_t page_idx) const {
+    if (!db_ || book_id <= 0) return false;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql =
+        "SELECT 1 FROM bookmarks WHERE book_id = ? AND chapter_idx = ? AND page_idx = ? LIMIT 1;";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_int64(st, 1, book_id);
+    sqlite3_bind_int64(st, 2, static_cast<int64_t>(chapter_idx));
+    sqlite3_bind_int64(st, 3, static_cast<int64_t>(page_idx));
+    bool found = (sqlite3_step(st) == SQLITE_ROW);
+    sqlite3_finalize(st);
+    return found;
+}
+
+std::vector<BookmarkRecord> Database::list_bookmarks(int64_t book_id) const {
+    std::vector<BookmarkRecord> out;
+    if (!db_ || book_id <= 0) return out;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql =
+        "SELECT id, book_id, chapter_idx, page_idx, label, created_at "
+        "FROM bookmarks WHERE book_id = ? ORDER BY chapter_idx ASC, page_idx ASC;";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return out;
+    sqlite3_bind_int64(st, 1, book_id);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        BookmarkRecord b;
+        b.id = sqlite3_column_int64(st, 0);
+        b.book_id = sqlite3_column_int64(st, 1);
+        b.chapter_idx = static_cast<std::size_t>(sqlite3_column_int64(st, 2));
+        b.page_idx = static_cast<std::size_t>(sqlite3_column_int64(st, 3));
+        b.label = col_text(st, 4);
+        b.created_at = sqlite3_column_int64(st, 5);
+        out.push_back(std::move(b));
+    }
+    sqlite3_finalize(st);
+    return out;
 }
 
 }  // namespace tome::library

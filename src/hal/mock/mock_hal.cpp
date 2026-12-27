@@ -204,6 +204,11 @@ std::vector<WifiNetwork> MockPowerWifi::scan_networks() {
     return {
         {"HomeNetwork-5G", -48, true},
         {"LibraryGuest", -66, false},
+        {"StudioMesh-2.4G", -55, true},
+        {"CafeEspresso", -71, true},
+        {"NeighborWiFi", -78, true},
+        {"KoboLab-Dev", -60, true},
+        {"AirportFree", -83, false},
     };
 }
 

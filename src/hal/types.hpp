@@ -34,6 +34,12 @@ enum class PixelFormat {
     RGBA8888
 };
 
+enum class OrientationLock {
+    Unlocked = 0,
+    Portrait = 1,
+    Landscape = 2
+};
+
 struct RefreshStats {
     uint64_t partial_refreshes = 0;
     uint64_t full_refreshes = 0;

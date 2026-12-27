@@ -20,7 +20,8 @@ uint64_t monotonic_ms() {
 }  // namespace
 
 App::App(hal::DisplayHAL& display, hal::InputHAL& input, hal::FrontlightHAL& frontlight,
-         hal::PowerWifiHAL& power_wifi, hal::BluetoothHAL& bluetooth, AppConfig config)
+         hal::PowerWifiHAL& power_wifi, hal::BluetoothHAL& bluetooth, AppConfig config,
+         hal::SshServiceHAL* ssh_service)
     : display_(display),
       input_(input),
       frontlight_(frontlight),
@@ -28,6 +29,13 @@ App::App(hal::DisplayHAL& display, hal::InputHAL& input, hal::FrontlightHAL& fro
       bluetooth_(bluetooth),
       config_(std::move(config)),
       opds_(power_wifi_) {
+    if (ssh_service) {
+        ssh_service_ = ssh_service;
+    } else {
+        owned_ssh_ = std::make_unique<hal::mock::MockSshService>();
+        ssh_service_ = owned_ssh_.get();
+    }
+
     layout_cfg_.viewport_w = display_.width();
     layout_cfg_.viewport_h = display_.height();
     layout_cfg_.dpi = display_.dpi();
@@ -36,6 +44,83 @@ App::App(hal::DisplayHAL& display, hal::InputHAL& input, hal::FrontlightHAL& fro
     gc.width = display_.width();
     gc.height = display_.height();
     gestures_ = hal::GestureRecognizer(gc);
+
+    settings_view_ = std::make_unique<SettingsView>(
+        display_, frontlight_, power_wifi_, bluetooth_, *ssh_service_, gestures_, db_, fonts_);
+    wire_settings_callbacks();
+}
+
+void App::wire_settings_callbacks() {
+    SettingsCallbacks cbs;
+    cbs.on_exit_to_library = [this]() {
+        set_view(AppView::Library);
+    };
+    cbs.on_dismiss = [this]() {
+        if (doc_) set_view(AppView::Reader);
+        else set_view(AppView::Library);
+    };
+    cbs.on_open_opds = [this]() {
+        set_view(AppView::Opds);
+    };
+    cbs.on_step_brightness = [this](int delta) { step_brightness(delta); };
+    cbs.on_step_warmth = [this](int delta) { step_warmth(delta); };
+    cbs.on_set_font_size = [this](float pt) { set_font_size(pt); };
+    cbs.on_set_font_family = [this](render::FontFamily fam) { set_font_family(fam); };
+    cbs.on_set_dark_mode = [this](bool dark) {
+        display_.set_dark_mode(dark);
+        save_current_book_state();
+        show_toast(dark ? "Dark Mode" : "Light Mode");
+    };
+    cbs.on_set_orientation_lock = [this](hal::OrientationLock lock) { set_orientation_lock(lock); };
+    cbs.on_set_rotation = [this](int deg, bool auto_rot) { set_screen_rotation(deg, auto_rot); };
+    cbs.on_toggle_wifi_quick = [this]() { toggle_wifi(); };
+    cbs.on_toggle_bt_quick = [this]() { toggle_bluetooth(); };
+    cbs.on_sync_now = [this]() {
+        hal::WifiGuard guard(power_wifi_);
+        if (guard.active) show_toast("Sync completed");
+        else show_toast("Wi-Fi unavailable");
+    };
+    cbs.on_full_refresh = [this]() {
+        display_.flush_full(hal::RefreshMode::FullCleanup);
+        show_toast("Refreshed");
+    };
+    cbs.on_toggle_usbms = [this]() {
+        if (power_wifi_.is_usbms_active()) {
+            power_wifi_.exit_usbms();
+            set_view(AppView::Settings);
+            show_toast("USBMS stopped");
+        } else if (power_wifi_.enter_usbms("/dev/mmcblk0p3", "/mnt/onboard")) {
+            set_view(AppView::Usbms);
+        } else {
+            show_toast("USBMS failed");
+        }
+    };
+    cbs.on_exit_to_nickel = [this]() {
+        power_wifi_.request_exit_to_nickel();
+        running_ = false;
+    };
+    cbs.on_reboot_to_nickel = [this]() {
+        power_wifi_.request_reboot();
+        running_ = false;
+    };
+    cbs.on_power_off = [this]() { trigger_power_off(); };
+    cbs.on_settings_changed = [this]() { save_settings(); };
+    cbs.on_toast = [this](const std::string& msg) { show_toast(msg); };
+    cbs.get_font_size_pt = [this]() { return layout_cfg_.font_size_pt; };
+    cbs.get_font_family = [this]() { return layout_cfg_.body_font; };
+    cbs.get_orientation_lock = [this]() { return orientation_lock_; };
+    cbs.get_rotation_deg = [this]() { return screen_rotation_; };
+    cbs.get_auto_rotation = [this]() { return auto_rotation_; };
+    settings_view_->set_callbacks(std::move(cbs));
+}
+
+void App::set_view(AppView v) {
+    if (v == AppView::Settings && view_ != AppView::Settings) {
+        return_view_ = (doc_ && view_ == AppView::Reader) ? AppView::Reader : AppView::Library;
+        settings_view_->set_overlay_mode(view_ == AppView::Reader && doc_ != nullptr);
+    }
+    view_ = v;
+    gestures_.set_ui_mode(view_ != AppView::Reader);
 }
 
 bool App::init() {
@@ -70,6 +155,7 @@ void App::load_settings() {
     int warmth = std::stoi(db_.get_setting("frontlight_warmth", "30"));
     frontlight_.set_brightness(bright);
     frontlight_.set_warmth(warmth);
+    if (bright > 0) saved_frontlight_brightness_ = bright;
 
     gestures_.set_corner_action(
         hal::CornerSlot::TopLeft,
@@ -83,6 +169,57 @@ void App::load_settings() {
     gestures_.set_corner_action(
         hal::CornerSlot::BottomRight,
         hal::corner_action_from_string(db_.get_setting("corner_br", "brightness_up")));
+
+    gestures_.set_corner_hold_action(
+        hal::CornerSlot::TopLeft,
+        hal::corner_action_from_string(db_.get_setting("corner_tl_hold", "toggle_frontlight")));
+    gestures_.set_corner_hold_action(
+        hal::CornerSlot::TopRight,
+        hal::corner_action_from_string(db_.get_setting("corner_tr_hold", "toggle_touch_lock")));
+    gestures_.set_corner_hold_action(
+        hal::CornerSlot::BottomLeft,
+        hal::corner_action_from_string(db_.get_setting("corner_bl_hold", "bookmark_page")));
+    gestures_.set_corner_hold_action(
+        hal::CornerSlot::BottomRight,
+        hal::corner_action_from_string(db_.get_setting("corner_br_hold", "full_refresh")));
+
+    orientation_lock_ = static_cast<hal::OrientationLock>(
+        std::clamp(std::stoi(db_.get_setting("orientation_lock", "0")), 0, 2));
+    screen_rotation_ = std::stoi(db_.get_setting("screen_rotation", "0"));
+    auto_rotation_ = (db_.get_setting("auto_rotation", "0") == "1");
+    display_.set_rotation(screen_rotation_);
+    input_.set_rotation(screen_rotation_);
+
+    auto& st = settings_view_->state();
+    st.wifi_idle_timeout_sec =
+        std::stoi(db_.get_setting("wifi_idle_timeout_sec", std::to_string(config_.wifi_idle_timeout_sec)));
+    power_wifi_.set_idle_timeout_sec(
+        st.wifi_idle_timeout_sec > 0 ? st.wifi_idle_timeout_sec : 86400);
+
+    st.book_sync_url = db_.get_setting("book_sync_url", st.book_sync_url);
+    st.book_sync_token = db_.get_setting("book_sync_token", "");
+    st.book_sync_auto = (db_.get_setting("book_sync_auto", "0") == "1");
+
+    ssh_service_->set_port(std::stoi(db_.get_setting("ssh_port", "2222")));
+    ssh_service_->set_auth_mode(db_.get_setting("ssh_auth_mode", "key") == "password"
+                                    ? hal::SshAuthMode::PasswordAndKey
+                                    : hal::SshAuthMode::KeyOnly);
+
+    st.net_hostname = db_.get_setting("net_hostname", st.net_hostname);
+    st.net_static_ip_enabled = (db_.get_setting("net_static_ip_enabled", "0") == "1");
+    st.net_static_ip = db_.get_setting("net_static_ip", st.net_static_ip);
+    st.net_gateway = db_.get_setting("net_gateway", st.net_gateway);
+    st.net_dns = db_.get_setting("net_dns", st.net_dns);
+    st.net_proxy_enabled = (db_.get_setting("net_proxy_enabled", "0") == "1");
+    st.net_proxy_url = db_.get_setting("net_proxy_url", st.net_proxy_url);
+
+    const std::size_t bt_count = static_cast<std::size_t>(hal::Bt8BitDoButton::Count);
+    for (std::size_t i = 0; i < bt_count; ++i) {
+        auto btn = static_cast<hal::Bt8BitDoButton>(i);
+        std::string key = std::string("bt8bitdo_") + hal::bt8bitdo_button_id(btn);
+        std::string def = hal::corner_action_name(hal::bt8bitdo_default_action(btn));
+        st.bt8bitdo_map[i] = hal::corner_action_from_string(db_.get_setting(key, def));
+    }
 }
 
 void App::save_settings() {
@@ -96,6 +233,43 @@ void App::save_settings() {
                     hal::corner_action_name(gestures_.corner_action(hal::CornerSlot::BottomLeft)));
     db_.set_setting("corner_br",
                     hal::corner_action_name(gestures_.corner_action(hal::CornerSlot::BottomRight)));
+
+    db_.set_setting("corner_tl_hold",
+                    hal::corner_action_name(gestures_.corner_hold_action(hal::CornerSlot::TopLeft)));
+    db_.set_setting("corner_tr_hold",
+                    hal::corner_action_name(gestures_.corner_hold_action(hal::CornerSlot::TopRight)));
+    db_.set_setting("corner_bl_hold",
+                    hal::corner_action_name(gestures_.corner_hold_action(hal::CornerSlot::BottomLeft)));
+    db_.set_setting("corner_br_hold",
+                    hal::corner_action_name(gestures_.corner_hold_action(hal::CornerSlot::BottomRight)));
+
+    db_.set_setting("orientation_lock", std::to_string(static_cast<int>(orientation_lock_)));
+    db_.set_setting("screen_rotation", std::to_string(screen_rotation_));
+    db_.set_setting("auto_rotation", auto_rotation_ ? "1" : "0");
+
+    const auto& st = settings_view_->state();
+    db_.set_setting("wifi_idle_timeout_sec", std::to_string(st.wifi_idle_timeout_sec));
+    db_.set_setting("book_sync_url", st.book_sync_url);
+    db_.set_setting("book_sync_token", st.book_sync_token);
+    db_.set_setting("book_sync_auto", st.book_sync_auto ? "1" : "0");
+    db_.set_setting("ssh_port", std::to_string(ssh_service_->port()));
+    db_.set_setting("ssh_auth_mode",
+                    ssh_service_->auth_mode() == hal::SshAuthMode::PasswordAndKey ? "password" : "key");
+
+    db_.set_setting("net_hostname", st.net_hostname);
+    db_.set_setting("net_static_ip_enabled", st.net_static_ip_enabled ? "1" : "0");
+    db_.set_setting("net_static_ip", st.net_static_ip);
+    db_.set_setting("net_gateway", st.net_gateway);
+    db_.set_setting("net_dns", st.net_dns);
+    db_.set_setting("net_proxy_enabled", st.net_proxy_enabled ? "1" : "0");
+    db_.set_setting("net_proxy_url", st.net_proxy_url);
+
+    const std::size_t bt_count = static_cast<std::size_t>(hal::Bt8BitDoButton::Count);
+    for (std::size_t i = 0; i < bt_count; ++i) {
+        auto btn = static_cast<hal::Bt8BitDoButton>(i);
+        std::string key = std::string("bt8bitdo_") + hal::bt8bitdo_button_id(btn);
+        db_.set_setting(key, hal::corner_action_name(st.bt8bitdo_map[i]));
+    }
 }
 
 bool App::open_book(const std::string& path) {
@@ -250,6 +424,103 @@ void App::toggle_touch_lock() {
     show_toast(gestures_.touch_locked() ? "Touch Locked" : "Touch Unlocked");
 }
 
+void App::toggle_frontlight() {
+    if (frontlight_.brightness() > 0) {
+        saved_frontlight_brightness_ = frontlight_.brightness();
+        frontlight_.set_brightness(0);
+        show_toast("Frontlight OFF");
+    } else {
+        int restore = saved_frontlight_brightness_ > 0 ? saved_frontlight_brightness_ : 40;
+        frontlight_.set_brightness(restore);
+        show_toast("Light " + std::to_string(restore) + "%");
+    }
+    db_.set_setting("frontlight_brightness", std::to_string(frontlight_.brightness()));
+}
+
+void App::toggle_bookmark() {
+    if (current_book_id_ <= 0) {
+        show_toast("No book open");
+        return;
+    }
+    if (db_.has_bookmark(current_book_id_, chapter_idx_, page_idx_)) {
+        db_.remove_bookmark(current_book_id_, chapter_idx_, page_idx_);
+        show_toast("Bookmark removed");
+    } else {
+        std::string lbl = "Ch " + std::to_string(chapter_idx_ + 1) + " p." +
+                          std::to_string(page_idx_ + 1);
+        db_.add_bookmark(current_book_id_, chapter_idx_, page_idx_, lbl);
+        show_toast("Bookmarked");
+    }
+}
+
+void App::open_toc() {
+    if (!doc_) {
+        show_toast("No book open");
+        return;
+    }
+    toc_page_ = static_cast<int>(chapter_idx_) / 8;
+    set_view(AppView::Toc);
+}
+
+void App::toggle_wifi() {
+    if (power_wifi_.wifi_state() == hal::WifiState::Off) {
+        power_wifi_.acquire_wifi();
+        show_toast("Wi-Fi ON");
+    } else {
+        power_wifi_.force_wifi_off();
+        show_toast("Wi-Fi OFF");
+    }
+}
+
+void App::toggle_bluetooth() {
+    bool next = !bluetooth_.is_powered();
+    bluetooth_.set_powered(next);
+    show_toast(next ? "Bluetooth ON" : "Bluetooth OFF");
+}
+
+void App::set_orientation_lock(hal::OrientationLock lock) {
+    orientation_lock_ = lock;
+    save_settings();
+    if (lock == hal::OrientationLock::Portrait) show_toast("Locked: Portrait");
+    else if (lock == hal::OrientationLock::Landscape) show_toast("Locked: Landscape");
+    else show_toast("Orientation Unlocked");
+}
+
+void App::set_screen_rotation(int deg, bool auto_rot) {
+    auto_rotation_ = auto_rot;
+    int r = ((deg % 360) + 360) % 360;
+    screen_rotation_ = (r == 90 || r == 180 || r == 270) ? r : 0;
+    display_.set_rotation(screen_rotation_);
+    input_.set_rotation(screen_rotation_);
+    save_settings();
+    if (auto_rot) show_toast("Rotation: Auto");
+    else show_toast("Rotation: " + std::to_string(screen_rotation_) + " deg");
+}
+
+void App::execute_corner_action(hal::CornerAction action) {
+    switch (action) {
+        case hal::CornerAction::None:             break;
+        case hal::CornerAction::NextPage:         next_page(); break;
+        case hal::CornerAction::PrevPage:         prev_page(); break;
+        case hal::CornerAction::ToggleFrontlight: toggle_frontlight(); break;
+        case hal::CornerAction::ToggleDarkMode:   toggle_dark_mode(); break;
+        case hal::CornerAction::BookmarkPage:     toggle_bookmark(); break;
+        case hal::CornerAction::OpenToc:          open_toc(); break;
+        case hal::CornerAction::ToggleWifi:       toggle_wifi(); break;
+        case hal::CornerAction::FullRefresh:
+            display_.flush_full(hal::RefreshMode::FullCleanup);
+            show_toast("Refreshed");
+            break;
+        case hal::CornerAction::ToggleTouchLock:  toggle_touch_lock(); break;
+        case hal::CornerAction::BrightnessUp:     step_brightness(+10); break;
+        case hal::CornerAction::BrightnessDown:   step_brightness(-10); break;
+        case hal::CornerAction::OpenMenu:
+            set_view(view_ == AppView::Reader ? AppView::Settings
+                                              : (doc_ ? AppView::Reader : AppView::Library));
+            break;
+    }
+}
+
 void App::render_sleep_screen(const std::string& headline, const std::string& subtitle) {
     const int w = display_.width();
     const int h = display_.height();
@@ -294,7 +565,6 @@ void App::toggle_standby() {
 
         // Attempt hardware suspend-to-RAM when on battery (MT8113 skips while charging).
         if (power_wifi_.suspend_to_ram()) {
-            // Resumed from hardware suspend: wake immediately.
             sleeping_ = false;
             frontlight_.set_brightness(saved_brightness_);
             ignore_power_until_ms_ = last_now_ms_ + 600;
@@ -320,6 +590,7 @@ void App::trigger_power_off() {
 
 void App::step_brightness(int delta) {
     int val = frontlight_.step_brightness(delta);
+    if (val > 0) saved_frontlight_brightness_ = val;
     db_.set_setting("frontlight_brightness", std::to_string(val));
     show_toast("Light " + std::to_string(val) + "%");
 }
@@ -342,6 +613,24 @@ void App::handle_event(const hal::InputEvent& ev) {
     if (ev.key == hal::KeyCode::Power && ev.timestamp_ms > 0 &&
         ev.timestamp_ms < ignore_power_until_ms_) {
         return;
+    }
+
+    // Intercept Bluetooth HID events in Settings Test Mode or custom 8BitDo Micro mappings.
+    if (ev.type == hal::InputEventType::BluetoothHidKey && !sleeping_) {
+        if (view_ == AppView::Settings &&
+            settings_view_->handle_bt_hid_event(ev.raw_code, ev.key)) {
+            render();
+            return;
+        }
+        if (ev.raw_code != 0) {
+            auto btn = hal::bt8bitdo_from_raw_code(ev.raw_code);
+            if (btn != hal::Bt8BitDoButton::Count) {
+                auto act = settings_view_->state().bt8bitdo_map[static_cast<std::size_t>(btn)];
+                execute_corner_action(act);
+                render();
+                return;
+            }
+        }
     }
 
     hal::UiAction act = gestures_.process(ev);
@@ -370,6 +659,22 @@ void App::handle_event(const hal::InputEvent& ev) {
             toggle_touch_lock();
             render();
             return;
+        case hal::UiActionType::ToggleFrontlight:
+            toggle_frontlight();
+            render();
+            return;
+        case hal::UiActionType::BookmarkPage:
+            toggle_bookmark();
+            render();
+            return;
+        case hal::UiActionType::OpenToc:
+            open_toc();
+            render();
+            return;
+        case hal::UiActionType::ToggleWifi:
+            toggle_wifi();
+            render();
+            return;
         case hal::UiActionType::BrightnessUp:
             step_brightness(+10);
             render();
@@ -382,10 +687,9 @@ void App::handle_event(const hal::InputEvent& ev) {
             display_.flush_full(hal::RefreshMode::FullCleanup);
             return;
         case hal::UiActionType::OpenMenu:
-            if (view_ == AppView::Reader) view_ = AppView::Settings;
-            else if (doc_) view_ = AppView::Reader;
-            else view_ = AppView::Library;
-            gestures_.set_ui_mode(view_ != AppView::Reader);
+            if (view_ == AppView::Reader) set_view(AppView::Settings);
+            else if (doc_) set_view(AppView::Reader);
+            else set_view(AppView::Library);
             render();
             return;
         case hal::UiActionType::NextPage:
@@ -415,17 +719,13 @@ void App::handle_event(const hal::InputEvent& ev) {
             const int w = display_.width();
             const int h = display_.height();
             if (view_ == AppView::Library) {
-                // Top-right [Settings] button
                 if (act.y < 145 && act.x >= w - 290) {
-                    std::fprintf(stderr, "[Tome] Library tap -> Settings (%d,%d)\n", act.x, act.y);
                     set_view(AppView::Settings);
                     render();
                     return;
                 }
-                // Top-right [Folders] button when inside a category
                 if (!current_category_.empty() && act.y < 145 &&
                     act.x >= w - 500 && act.x < w - 290) {
-                    std::fprintf(stderr, "[Tome] Library tap -> Folders (%d,%d)\n", act.x, act.y);
                     current_category_.clear();
                     library_page_ = 0;
                     refresh_library_lists();
@@ -434,7 +734,6 @@ void App::handle_event(const hal::InputEvent& ev) {
                 }
                 constexpr std::size_t kPerPage = 10;
                 if (current_category_.empty()) {
-                    // Folder category list + trailing "All Books" row
                     std::size_t total_rows = categories_.size() + 1;
                     std::size_t total_pages =
                         total_rows == 0 ? 1 : (total_rows + kPerPage - 1) / kPerPage;
@@ -458,8 +757,6 @@ void App::handle_event(const hal::InputEvent& ev) {
                             } else {
                                 current_category_ = "__ALL__";
                             }
-                            std::fprintf(stderr, "[Tome] Library open folder '%s' (%d,%d)\n",
-                                         current_category_.c_str(), act.x, act.y);
                             library_page_ = 0;
                             refresh_library_lists();
                             render();
@@ -467,7 +764,6 @@ void App::handle_event(const hal::InputEvent& ev) {
                     }
                     return;
                 }
-                // Bottom [Prev] / [Next] pagination buttons inside a category
                 if (act.y >= h - 140) {
                     std::size_t total_pages =
                         books_.empty() ? 1 : (books_.size() + kPerPage - 1) / kPerPage;
@@ -480,7 +776,6 @@ void App::handle_event(const hal::InputEvent& ev) {
                     }
                     return;
                 }
-                // Book rows (10 per page)
                 if (!books_.empty() && act.y >= 170) {
                     int row = (act.y - 170) / 128;
                     std::size_t idx = library_page_ * kPerPage +
@@ -493,57 +788,13 @@ void App::handle_event(const hal::InputEvent& ev) {
                 return;
             }
             if (view_ == AppView::Settings) {
-                // Top-right [Back] button
-                if (act.y < 145 && act.x >= w - 280) {
-                    set_view(doc_ ? AppView::Reader : AppView::Library);
+                if (settings_view_->handle_tap(act.x, act.y, w, h)) {
                     render();
-                    return;
                 }
-                if (act.y >= 175) {
-                    int row = (act.y - 175) / 110;
-                    std::fprintf(stderr, "[Tome] Settings tap row=%d (%d,%d)\n", row, act.x, act.y);
-                    switch (row) {
-                        case 0:
-                            set_view(AppView::Library);
-                            break;
-                        case 1:
-                            set_view(AppView::Opds);
-                            break;
-                        case 2:
-                            toggle_dark_mode();
-                            break;
-                        case 3:
-                            toggle_touch_lock();
-                            break;
-                        case 4:
-                            step_brightness(act.x < w / 2 ? -10 : +10);
-                            break;
-                        case 5:
-                            step_warmth(act.x < w / 2 ? -10 : +10);
-                            break;
-                        case 6:
-                            set_font_size(layout_cfg_.font_size_pt + (act.x < w / 2 ? -2.0f : +2.0f));
-                            break;
-                        case 7: {
-                            int next_fam = (static_cast<int>(layout_cfg_.body_font) + 1) % 3;
-                            set_font_family(static_cast<render::FontFamily>(next_fam));
-                            break;
-                        }
-                        case 8:
-                            display_.flush_full(hal::RefreshMode::FullCleanup);
-                            show_toast("Refreshed");
-                            break;
-                        case 9:
-                            power_wifi_.request_exit_to_nickel();
-                            running_ = false;
-                            return;
-                        case 10:
-                            power_wifi_.request_reboot();
-                            running_ = false;
-                            return;
-                        default:
-                            break;
-                    }
+                return;
+            }
+            if (view_ == AppView::Toc) {
+                if (toc_hits_.dispatch(act.x, act.y)) {
                     render();
                 }
                 return;
@@ -553,6 +804,12 @@ void App::handle_event(const hal::InputEvent& ev) {
                     set_view(AppView::Settings);
                     render();
                 }
+                return;
+            }
+            if (view_ == AppView::Usbms) {
+                power_wifi_.exit_usbms();
+                set_view(AppView::Settings);
+                render();
                 return;
             }
             return;
@@ -623,7 +880,7 @@ void App::draw_toast(render::Canvas& canvas) {
                      fonts_, render::FontFamily::Sans, render::FontStyle::Regular, px, 0x00FFFFFFu);
 }
 
-void App::render_reader() {
+void App::render_reader(bool flush_display) {
     const std::string lhash = layout_cfg_.hash_string();
     layout::PageRenderCache::Key key{chapter_idx_, page_idx_, lhash};
     const auto* cached = page_cache_.get(key);
@@ -638,6 +895,8 @@ void App::render_reader() {
         std::copy(buf.begin(), buf.end(), fb);
         page_cache_.put(key, std::move(buf));
     }
+
+    if (!flush_display) return;
 
     render::Canvas c(fb, display_.width(), display_.height());
     draw_toast(c);
@@ -663,14 +922,12 @@ void App::render_library() {
     c.draw_text(80, 108, heading, fonts_, render::FontFamily::Serif,
                 render::FontStyle::Bold, 54, 0x00141414u);
 
-    // Top-right [Settings] button
     hal::Rect settings_btn{w - 270, 48, 190, 74};
     c.draw_rect(settings_btn, 0x00222222u, 2);
     c.draw_text(static_cast<float>(settings_btn.x + 28), static_cast<float>(settings_btn.y + 49),
                 "Settings", fonts_, render::FontFamily::Sans, render::FontStyle::Regular, 34,
                 0x00141414u);
 
-    // Optional [Folders] button when viewing inside a category
     if (!current_category_.empty()) {
         hal::Rect folders_btn{w - 480, 48, 190, 74};
         c.draw_rect(folders_btn, 0x00222222u, 2);
@@ -691,7 +948,6 @@ void App::render_library() {
     int y = 175;
 
     if (current_category_.empty()) {
-        // Folder category list + "All Books" row
         for (std::size_t i = start; i < end; ++i) {
             bool is_all = (i == categories_.size());
             std::string label = is_all ? "All Books" : categories_[i].name;
@@ -732,7 +988,6 @@ void App::render_library() {
         }
     }
 
-    // Bottom pagination bar
     c.draw_hline(80, h - 135, w - 160, 0x00333333u, 2);
     hal::Rect prev_btn{80, h - 110, 200, 74};
     hal::Rect next_btn{w - 280, h - 110, 200, 74};
@@ -766,57 +1021,85 @@ void App::render_library() {
 void App::render_settings() {
     const int w = display_.width();
     const int h = display_.height();
-    render::Canvas c(display_.framebuffer(), w, h);
-    c.fill(0x00FFFFFFu);
-    c.draw_text(80, 108, "Tome Settings", fonts_, render::FontFamily::Serif,
-                render::FontStyle::Bold, 54, 0x00141414u);
 
-    hal::Rect back_btn{w - 260, 48, 180, 74};
-    c.draw_rect(back_btn, 0x00222222u, 2);
-    c.draw_text(static_cast<float>(back_btn.x + 50), static_cast<float>(back_btn.y + 49),
-                "Back", fonts_, render::FontFamily::Sans, render::FontStyle::Regular, 34,
-                0x00141414u);
-    c.draw_hline(80, 145, w - 160, 0x00333333u, 3);
-
-    const std::vector<std::string> rows = {
-        "Open Library (" + std::to_string(books_.size()) + " books)",
-        "OPDS Catalogs (" + std::to_string(opds_catalogs_.size()) + " feeds)",
-        "Theme: " + std::string(display_.dark_mode() ? "Dark" : "Light") + "  [Tap to Toggle]",
-        "Touch Lock: " + std::string(gestures_.touch_locked() ? "ON" : "OFF") + "  [Tap to Toggle]",
-        "Brightness:   [ - ]   " + std::to_string(frontlight_.brightness()) + "%   [ + ]",
-        "Warmth:   [ - ]   " + std::to_string(frontlight_.warmth()) + "%   [ + ]",
-        "Font Size:   [ - ]   " + std::to_string(static_cast<int>(layout_cfg_.font_size_pt)) + "pt   [ + ]",
-        "Font Family: " + std::string(render::FontManager::family_name(layout_cfg_.body_font)) + "  [Tap to Cycle]",
-        "Full E Ink Refresh",
-        "Exit to Nickel",
-        "Reboot to Nickel",
-    };
-
-    int y = 175;
-    for (std::size_t i = 0; i < rows.size(); ++i) {
-        hal::Rect box{80, y + 8, w - 160, 92};
-        uint32_t border = (i >= 9) ? 0x00141414u : 0x00AAAAAAu;
-        c.draw_rect(box, border, (i >= 9) ? 3 : 2);
-        c.draw_text(112, static_cast<float>(y + 66), rows[i], fonts_, render::FontFamily::Sans,
-                    render::FontStyle::Regular, 34, 0x00141414u);
-        y += 110;
+    if (settings_view_->overlay_mode() && doc_) {
+        render_reader(false);
+    } else {
+        render::Canvas bg(display_.framebuffer(), w, h);
+        bg.fill(0x00FFFFFFu);
     }
 
-    std::string status = "Wi-Fi: " +
-                         std::string(power_wifi_.wifi_state() == hal::WifiState::Off ? "OFF" : "ON") +
-                         "  |  BT: " + std::string(bluetooth_.is_powered() ? "ON" : "OFF") +
-                         "  |  Bat: " + std::to_string(power_wifi_.battery_percent()) + "%" +
-                         (power_wifi_.is_charging() ? "+" : "") +
-                         "  |  Corners: TL=Dark TR=Lock BL=- BR=+";
-    c.draw_text(80, static_cast<float>(h - 62), status, fonts_, render::FontFamily::Sans,
-                render::FontStyle::Regular, 24, 0x00555555u);
-
+    render::Canvas c(display_.framebuffer(), w, h);
+    settings_view_->render(c, w, h);
     draw_toast(c);
+
     hal::RefreshMode mode = (last_rendered_view_ != AppView::Settings)
                                 ? hal::RefreshMode::FullCleanup
-                                : hal::RefreshMode::StandardText;
+                                : hal::RefreshMode::FastMono;
     display_.flush_full(mode);
     last_rendered_view_ = AppView::Settings;
+}
+
+void App::render_toc() {
+    toc_hits_.clear();
+    Palette pal;
+    const int w = display_.width();
+    const int h = display_.height();
+    const float s = ui_scale(w, h);
+    render::Canvas c(display_.framebuffer(), w, h);
+    c.fill(pal.paper);
+
+    int hdr_h = scaled_px(s, 112);
+    c.draw_text(static_cast<float>(scaled_px(s, 40)), static_cast<float>(scaled_px(s, 72)),
+                "Table of Contents", fonts_, render::FontFamily::Serif,
+                render::FontStyle::Bold, scaled_px(s, 44), pal.ink);
+    int bw = scaled_px(s, 170);
+    draw_button(c, fonts_, pal, toc_hits_, {w - scaled_px(s, 40) - bw, scaled_px(s, 22), bw, scaled_px(s, 68)},
+                "Close", ButtonStyle::Outline, scaled_px(s, 26),
+                [this]() { set_view(doc_ ? AppView::Reader : AppView::Library); }, "toc_close");
+    c.draw_hline(0, hdr_h - 2, w, pal.ink, 2);
+
+    std::size_t ch_count = doc_ ? doc_->chapter_count() : 0;
+    int pag_h = scaled_px(s, 94);
+    int pad_x = scaled_px(s, 36);
+    int inner_w = w - pad_x * 2;
+    int card_h = scaled_px(s, 108);
+    int gap = scaled_px(s, 16);
+    int avail_h = h - hdr_h - pag_h - scaled_px(s, 36);
+    int per_page = std::max(1, avail_h / (card_h + gap));
+    int total_pages = std::max(1, (static_cast<int>(ch_count) + per_page - 1) / per_page);
+    toc_page_ = std::clamp(toc_page_, 0, total_pages - 1);
+
+    int y = hdr_h + scaled_px(s, 20);
+    int start = toc_page_ * per_page;
+    int end = std::min(static_cast<int>(ch_count), start + per_page);
+    for (int i = start; i < end; ++i) {
+        std::string title = doc_->chapter(static_cast<std::size_t>(i)).title;
+        if (title.empty()) title = "Chapter " + std::to_string(i + 1);
+        bool active = (static_cast<std::size_t>(i) == chapter_idx_);
+        draw_menu_card(c, fonts_, pal, toc_hits_, {pad_x, y, inner_w, card_h},
+                       {title, "", active ? "Current" : "", pal.success, false, active, false,
+                        IconKind::Bookmark, active, "toc_ch_" + std::to_string(i)},
+                       s, [this, i]() {
+                           chapter_idx_ = static_cast<std::size_t>(i);
+                           page_idx_ = 0;
+                           repaginate_current_chapter();
+                           save_current_book_state();
+                           set_view(AppView::Reader);
+                       });
+        y += card_h + gap;
+    }
+
+    draw_pagination_bar(c, fonts_, pal, toc_hits_, {0, h - pag_h, w, pag_h},
+                        toc_page_, total_pages, scaled_px(s, 25),
+                        [this]() { if (toc_page_ > 0) --toc_page_; },
+                        [this, total_pages]() { if (toc_page_ + 1 < total_pages) ++toc_page_; },
+                        "toc_page");
+
+    draw_toast(c);
+    display_.flush_full(last_rendered_view_ != AppView::Toc ? hal::RefreshMode::FullCleanup
+                                                            : hal::RefreshMode::FastMono);
+    last_rendered_view_ = AppView::Toc;
 }
 
 void App::render_opds() {
@@ -851,7 +1134,10 @@ void App::render_usbms() {
                 render::FontStyle::Bold, 56, 0x00141414u);
     c.draw_text(80, 520, "Connect to your computer to add EPUB/PDF/MD/TXT books.", fonts_,
                 render::FontFamily::Sans, render::FontStyle::Regular, 32, 0x00444444u);
+    c.draw_text(80, 620, "Tap anywhere on screen to exit USB Mass Storage.", fonts_,
+                render::FontFamily::Sans, render::FontStyle::Regular, 28, 0x001B4F9Cu);
     display_.flush_full(hal::RefreshMode::FullCleanup);
+    last_rendered_view_ = AppView::Usbms;
 }
 
 void App::render() {
@@ -860,6 +1146,7 @@ void App::render() {
         case AppView::Library:  render_library(); break;
         case AppView::Settings: render_settings(); break;
         case AppView::Opds:     render_opds(); break;
+        case AppView::Toc:      render_toc(); break;
         case AppView::Usbms:    render_usbms(); break;
     }
 }

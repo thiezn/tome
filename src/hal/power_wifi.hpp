@@ -39,6 +39,8 @@ public:
     virtual void tick(uint64_t now_ms) = 0;
 
     virtual WifiState wifi_state() const = 0;
+    virtual std::string ip_address() const { return ""; }
+    virtual std::string connected_ssid() const { return ""; }
     virtual std::vector<WifiNetwork> scan_networks() = 0;
     virtual bool connect(const std::string& ssid, const std::string& psk) = 0;
 

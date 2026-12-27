@@ -6,23 +6,54 @@ namespace tome::hal {
 
 const char* corner_action_name(CornerAction action) {
     switch (action) {
-        case CornerAction::None:            return "none";
-        case CornerAction::ToggleDarkMode:  return "toggle_dark_mode";
-        case CornerAction::ToggleTouchLock: return "toggle_touch_lock";
-        case CornerAction::BrightnessUp:    return "brightness_up";
-        case CornerAction::BrightnessDown:  return "brightness_down";
-        case CornerAction::FullRefresh:     return "full_refresh";
-        case CornerAction::OpenMenu:        return "open_menu";
+        case CornerAction::None:             return "none";
+        case CornerAction::NextPage:         return "next_page";
+        case CornerAction::PrevPage:         return "prev_page";
+        case CornerAction::ToggleFrontlight: return "toggle_frontlight";
+        case CornerAction::ToggleDarkMode:   return "toggle_dark_mode";
+        case CornerAction::BookmarkPage:     return "bookmark_page";
+        case CornerAction::OpenToc:          return "open_toc";
+        case CornerAction::ToggleWifi:       return "toggle_wifi";
+        case CornerAction::FullRefresh:      return "full_refresh";
+        case CornerAction::ToggleTouchLock:  return "toggle_touch_lock";
+        case CornerAction::BrightnessUp:     return "brightness_up";
+        case CornerAction::BrightnessDown:   return "brightness_down";
+        case CornerAction::OpenMenu:         return "open_menu";
     }
     return "none";
 }
 
+const char* corner_action_label(CornerAction action) {
+    switch (action) {
+        case CornerAction::None:             return "None";
+        case CornerAction::NextPage:         return "Next Page";
+        case CornerAction::PrevPage:         return "Previous Page";
+        case CornerAction::ToggleFrontlight: return "Toggle Frontlight";
+        case CornerAction::ToggleDarkMode:   return "Toggle Dark Mode";
+        case CornerAction::BookmarkPage:     return "Bookmark Page";
+        case CornerAction::OpenToc:          return "Open Table of Contents";
+        case CornerAction::ToggleWifi:       return "Toggle Wi-Fi";
+        case CornerAction::FullRefresh:      return "Force Full Refresh";
+        case CornerAction::ToggleTouchLock:  return "Toggle Touch Lock";
+        case CornerAction::BrightnessUp:     return "Brightness +10%";
+        case CornerAction::BrightnessDown:   return "Brightness -10%";
+        case CornerAction::OpenMenu:         return "Open Settings";
+    }
+    return "None";
+}
+
 CornerAction corner_action_from_string(const std::string& name) {
+    if (name == "next_page")         return CornerAction::NextPage;
+    if (name == "prev_page")         return CornerAction::PrevPage;
+    if (name == "toggle_frontlight") return CornerAction::ToggleFrontlight;
     if (name == "toggle_dark_mode")  return CornerAction::ToggleDarkMode;
+    if (name == "bookmark_page")     return CornerAction::BookmarkPage;
+    if (name == "open_toc")          return CornerAction::OpenToc;
+    if (name == "toggle_wifi")       return CornerAction::ToggleWifi;
+    if (name == "full_refresh")      return CornerAction::FullRefresh;
     if (name == "toggle_touch_lock") return CornerAction::ToggleTouchLock;
     if (name == "brightness_up")     return CornerAction::BrightnessUp;
     if (name == "brightness_down")   return CornerAction::BrightnessDown;
-    if (name == "full_refresh")      return CornerAction::FullRefresh;
     if (name == "open_menu")         return CornerAction::OpenMenu;
     return CornerAction::None;
 }
@@ -37,6 +68,33 @@ CornerAction GestureRecognizer::corner_action(CornerSlot slot) const {
     return cfg_.corners[static_cast<std::size_t>(slot)];
 }
 
+void GestureRecognizer::set_corner_hold_action(CornerSlot slot, CornerAction action) {
+    cfg_.corner_holds[static_cast<std::size_t>(slot)] = action;
+}
+
+CornerAction GestureRecognizer::corner_hold_action(CornerSlot slot) const {
+    return cfg_.corner_holds[static_cast<std::size_t>(slot)];
+}
+
+UiActionType GestureRecognizer::action_type_for_corner(CornerAction ca) {
+    switch (ca) {
+        case CornerAction::None:             return UiActionType::None;
+        case CornerAction::NextPage:         return UiActionType::NextPage;
+        case CornerAction::PrevPage:         return UiActionType::PrevPage;
+        case CornerAction::ToggleFrontlight: return UiActionType::ToggleFrontlight;
+        case CornerAction::ToggleDarkMode:   return UiActionType::ToggleDarkMode;
+        case CornerAction::BookmarkPage:     return UiActionType::BookmarkPage;
+        case CornerAction::OpenToc:          return UiActionType::OpenToc;
+        case CornerAction::ToggleWifi:       return UiActionType::ToggleWifi;
+        case CornerAction::FullRefresh:      return UiActionType::FullRefresh;
+        case CornerAction::ToggleTouchLock:  return UiActionType::ToggleTouchLock;
+        case CornerAction::BrightnessUp:     return UiActionType::BrightnessUp;
+        case CornerAction::BrightnessDown:   return UiActionType::BrightnessDown;
+        case CornerAction::OpenMenu:         return UiActionType::OpenMenu;
+    }
+    return UiActionType::None;
+}
+
 int GestureRecognizer::hit_test_corner(int x, int y) const {
     const int s = cfg_.corner_size;
     if (x < s && y < s) return static_cast<int>(CornerSlot::TopLeft);
@@ -49,15 +107,7 @@ int GestureRecognizer::hit_test_corner(int x, int y) const {
 UiAction GestureRecognizer::action_for_corner(CornerAction ca) const {
     UiAction out;
     out.from_touch = true;
-    switch (ca) {
-        case CornerAction::None:            out.type = UiActionType::None; break;
-        case CornerAction::ToggleDarkMode:  out.type = UiActionType::ToggleDarkMode; break;
-        case CornerAction::ToggleTouchLock: out.type = UiActionType::ToggleTouchLock; break;
-        case CornerAction::BrightnessUp:    out.type = UiActionType::BrightnessUp; break;
-        case CornerAction::BrightnessDown:  out.type = UiActionType::BrightnessDown; break;
-        case CornerAction::FullRefresh:     out.type = UiActionType::FullRefresh; break;
-        case CornerAction::OpenMenu:        out.type = UiActionType::OpenMenu; break;
-    }
+    out.type = action_type_for_corner(ca);
     return out;
 }
 
@@ -156,8 +206,10 @@ UiAction GestureRecognizer::process(const InputEvent& ev) {
             if (touch_locked_) {
                 // Allow deliberate long-press on the ToggleTouchLock corner to unlock.
                 if (down_corner_ >= 0 && down_corner_ == up_corner &&
-                    cfg_.corners[static_cast<std::size_t>(down_corner_)] ==
-                        CornerAction::ToggleTouchLock &&
+                    (cfg_.corners[static_cast<std::size_t>(down_corner_)] ==
+                         CornerAction::ToggleTouchLock ||
+                     cfg_.corner_holds[static_cast<std::size_t>(down_corner_)] ==
+                         CornerAction::ToggleTouchLock) &&
                     duration >= static_cast<uint64_t>(cfg_.unlock_long_press_ms)) {
                     out.type = UiActionType::ToggleTouchLock;
                     out.from_touch = true;
@@ -183,15 +235,26 @@ UiAction GestureRecognizer::process(const InputEvent& ev) {
                 return out;
             }
 
-            // Corner hotspot tap.
+            // Corner hotspot tap or tap-and-hold.
             if (down_corner_ >= 0 && down_corner_ == up_corner) {
-                return action_for_corner(cfg_.corners[static_cast<std::size_t>(down_corner_)]);
+                const auto idx = static_cast<std::size_t>(down_corner_);
+                if (duration >= static_cast<uint64_t>(cfg_.corner_hold_ms) &&
+                    cfg_.corner_holds[idx] != CornerAction::None) {
+                    return action_for_corner(cfg_.corner_holds[idx]);
+                }
+                return action_for_corner(cfg_.corners[idx]);
             }
 
-            // Standard tap zones: left 30% prev, center 40% menu, right 30% next.
+            // Top 15% activation zone opens Settings overlay while reading.
             out.from_touch = true;
             out.x = ev.x;
             out.y = ev.y;
+            if (ev.y < (cfg_.height * 15) / 100) {
+                out.type = UiActionType::OpenMenu;
+                return out;
+            }
+
+            // Standard tap zones: left 30% prev, center 40% menu, right 30% next.
             const int left_edge = (cfg_.width * 30) / 100;
             const int right_edge = (cfg_.width * 70) / 100;
             if (ev.x < left_edge) {

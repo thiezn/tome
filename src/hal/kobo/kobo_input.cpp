@@ -290,13 +290,14 @@ bool KoboInput::poll_event(InputEvent& out, int timeout_ms) {
                         kev.type = (ie.value == 1) ? InputEventType::BluetoothHidKey
                                                    : InputEventType::KeyRelease;
                         kev.key = BluetoothHAL::map_8bitdo_keycode(ie.code);
+                        pending_events_.push_back(kev);
                     } else {
                         kev.type = (ie.value == 1) ? InputEventType::KeyPress
                                                    : InputEventType::KeyRelease;
                         kev.key = map_physical_key(ie.code);
-                    }
-                    if (kev.key != KeyCode::Unknown) {
-                        pending_events_.push_back(kev);
+                        if (kev.key != KeyCode::Unknown) {
+                            pending_events_.push_back(kev);
+                        }
                     }
                 }
             } else if (ie.type == EV_SYN && ie.code == SYN_MT_REPORT && it->is_touch) {

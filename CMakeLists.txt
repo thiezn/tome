@@ -80,6 +80,8 @@ set(TOME_CORE_SOURCES
     src/layout/paginator.cpp
     src/library/database.cpp
     src/net/opds_client.cpp
+    src/ui/components.cpp
+    src/ui/settings_view.cpp
     src/ui/app.cpp
 )
 
@@ -90,6 +92,7 @@ if(TOME_TARGET_KOBO OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         src/hal/kobo/kobo_frontlight.cpp
         src/hal/kobo/kobo_power_wifi.cpp
         src/hal/kobo/kobo_bluetooth.cpp
+        src/hal/kobo/kobo_ssh_service.cpp
     )
 endif()
 

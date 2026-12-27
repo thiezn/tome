@@ -7,6 +7,12 @@ RUN dpkg --add-architecture armhf && \
     apt-get install -y --no-install-recommends \
       build-essential \
       crossbuild-essential-armhf \
+      ccache \
+      autoconf \
+      automake \
+      curl \
+      bzip2 \
+      make \
       cmake \
       ninja-build \
       pkg-config \
@@ -31,6 +37,176 @@ RUN dpkg --add-architecture armhf && \
 
 WORKDIR /src
 
-RUN printf '#!/bin/sh\nset -e\ncmake -B /src/build-arm -G Ninja -DCMAKE_TOOLCHAIN_FILE=/src/cmake/kobo-armhf.cmake -DCMAKE_BUILD_TYPE=Release\ncmake --build /src/build-arm -j$(nproc)\npython3 -c "\nimport os, re, shutil, subprocess\nfrom pathlib import Path\nout = Path(\"/src/dist/kobo-lib\")\nout.mkdir(parents=True, exist_ok=True)\nsearch = [Path(\"/lib/arm-linux-gnueabihf\"), Path(\"/usr/lib/arm-linux-gnueabihf\")]\nqueue = [Path(\"/src/build-arm/tome\")]\nseen = set()\ndef needed(p):\n    t = subprocess.check_output([\"arm-linux-gnueabihf-readelf\", \"-d\", str(p)], text=True, stderr=subprocess.DEVNULL)\n    return re.findall(r\"Shared library: \\[([^\\]]+)\\]\", t)\nwhile queue:\n    cur = queue.pop()\n    for lib in needed(cur):\n        if lib in seen: continue\n        seen.add(lib)\n        for d in search:\n            cand = d / lib\n            if cand.exists():\n                shutil.copy2(cand.resolve(), out / lib)\n                queue.append(cand.resolve())\n                break\nfor interp in (\"ld-linux-armhf.so.3\",):\n    for d in search:\n        cand = d / interp\n        if cand.exists():\n            shutil.copy2(cand.resolve(), out / interp)\n            break\nprint(\"Bundled\", len(list(out.iterdir())), \"ARMv7 shared libraries into\", out)\n"\nfile /src/build-arm/tome\n' > /build.sh && chmod +x /build.sh
+# Fast incremental Tome ARMv7hf build with ccache + smart shared-lib sync
+RUN cat <<'EOF' > /build.sh
+#!/bin/sh
+set -eu
+
+export CCACHE_DIR=/src/.ccache-arm
+export CCACHE_MAXSIZE=1G
+mkdir -p "${CCACHE_DIR}" /src/build-arm
+
+if [ ! -f /src/build-arm/build.ninja ]; then
+    cmake -B /src/build-arm -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE=/src/cmake/kobo-armhf.cmake \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+        -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+fi
+
+cmake --build /src/build-arm -j"$(nproc)"
+
+python3 - <<'PY'
+import re, shutil, subprocess
+from pathlib import Path
+
+out = Path("/src/dist/kobo-lib")
+out.mkdir(parents=True, exist_ok=True)
+search = [Path("/lib/arm-linux-gnueabihf"), Path("/usr/lib/arm-linux-gnueabihf")]
+queue = [Path("/src/build-arm/tome")]
+seen = set()
+copied = 0
+
+def needed(p):
+    t = subprocess.check_output(
+        ["arm-linux-gnueabihf-readelf", "-d", str(p)],
+        text=True,
+        stderr=subprocess.DEVNULL,
+    )
+    return re.findall(r"Shared library: \[([^\]]+)\]", t)
+
+def sync_file(src, dst):
+    global copied
+    src_r = src.resolve()
+    if dst.exists():
+        ss = src_r.stat()
+        ds = dst.stat()
+        if ss.st_size == ds.st_size and int(ss.st_mtime) == int(ds.st_mtime):
+            return
+    shutil.copy2(src_r, dst)
+    copied += 1
+
+while queue:
+    cur = queue.pop()
+    for lib in needed(cur):
+        if lib in seen:
+            continue
+        seen.add(lib)
+        for d in search:
+            cand = d / lib
+            if cand.exists():
+                sync_file(cand, out / lib)
+                queue.append(cand.resolve())
+                break
+
+for interp in ("ld-linux-armhf.so.3",):
+    for d in search:
+        cand = d / interp
+        if cand.exists():
+            sync_file(cand, out / interp)
+            break
+
+print(f"Synced ARMv7 shared libraries in {out}: {copied} updated, {len(list(out.iterdir()))} total")
+PY
+
+file /src/build-arm/tome
+ccache -s | head -n 5 || true
+EOF
+RUN chmod +x /build.sh
+
+# Latest Dropbear SSH static ARMv7hf build (following obynio/kobopatch-ssh directions)
+RUN cat <<'EOF' > /build-dropbear.sh
+#!/bin/sh
+set -eu
+
+OUT_DIR="/out"
+mkdir -p "${OUT_DIR}" /work
+cd /work
+
+echo "[dropbear] Resolving latest release from matt.ucc.asn.au ..."
+LATEST_INFO="$(python3 - <<'PY'
+import re, urllib.request
+
+FALLBACK_VER = "2025.88"
+FALLBACK_URL = f"https://matt.ucc.asn.au/dropbear/releases/dropbear-{FALLBACK_VER}.tar.bz2"
+
+def parse_ver(v):
+    return tuple(int(p) for p in v.split("."))
+
+urls = [
+    "https://matt.ucc.asn.au/dropbear/releases/",
+    "https://dropbear.nl/mirror/releases/",
+]
+found = {}
+for base in urls:
+    try:
+        req = urllib.request.Request(base, headers={"User-Agent": "tome-deploy/1.0"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+        for m in re.finditer(r'dropbear-(\d{4}\.\d+)\.tar\.bz2', html):
+            ver = m.group(1)
+            found[ver] = f"{base}dropbear-{ver}.tar.bz2"
+        if found:
+            break
+    except Exception:
+        continue
+
+if found:
+    best = max(found.keys(), key=parse_ver)
+    print(f"{best} {found[best]}")
+else:
+    print(f"{FALLBACK_VER} {FALLBACK_URL}")
+PY
+)"
+
+VER="$(echo "${LATEST_INFO}" | awk '{print $1}')"
+TAR_URL="$(echo "${LATEST_INFO}" | awk '{print $2}')"
+echo "[dropbear] Building Dropbear ${VER} from ${TAR_URL}"
+
+rm -rf "/work/dropbear-${VER}" /work/dropbear.tar.bz2
+curl -fL --retry 3 --connect-timeout 20 "${TAR_URL}" -o /work/dropbear.tar.bz2
+tar -xjf /work/dropbear.tar.bz2 -C /work
+cd "/work/dropbear-${VER}"
+
+# Local options tuned for Tome on Kobo Libra Colour
+cat <<'LOPT' > localoptions.h
+#define DROPBEAR_DEFPORT "2222"
+#define DEFAULT_PATH "/bin:/usr/bin:/sbin:/usr/sbin:/mnt/onboard/.adds/tome/bin"
+LOPT
+
+# Configure flags adapted from obynio/kobopatch-ssh (static ARMv7hf for zero glibc mismatch)
+./configure \
+  --host=arm-linux-gnueabihf \
+  --disable-zlib \
+  --disable-wtmp \
+  --disable-lastlog \
+  --disable-syslog \
+  --disable-utmpx \
+  --disable-utmp \
+  --disable-wtmpx \
+  --disable-loginfunc \
+  --disable-pututxline \
+  --disable-pututline \
+  --enable-bundled-libtom \
+  --disable-pam
+
+make -j"$(nproc)" PROGRAMS="dropbear dropbearkey scp" STATIC=1 LDFLAGS="-static"
+
+for bin in dropbear dropbearkey scp; do
+  if [ -f "${bin}" ]; then
+    arm-linux-gnueabihf-strip "${bin}" || true
+    cp -f "${bin}" "${OUT_DIR}/${bin}"
+    chmod 755 "${OUT_DIR}/${bin}"
+    file "${OUT_DIR}/${bin}"
+  else
+    echo "ERROR: expected binary ${bin} not built" >&2
+    exit 1
+  fi
+done
+
+echo "${VER}" > "${OUT_DIR}/DROPBEAR_VERSION"
+echo "[dropbear] Done! Version ${VER} saved to ${OUT_DIR}"
+EOF
+RUN chmod +x /build-dropbear.sh
 
 CMD ["/build.sh"]

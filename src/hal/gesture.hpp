@@ -17,15 +17,22 @@ enum class CornerSlot {
 
 enum class CornerAction {
     None = 0,
+    NextPage,
+    PrevPage,
+    ToggleFrontlight,
     ToggleDarkMode,
+    BookmarkPage,
+    OpenToc,
+    ToggleWifi,
+    FullRefresh,
     ToggleTouchLock,
     BrightnessUp,
     BrightnessDown,
-    FullRefresh,
     OpenMenu
 };
 
 const char* corner_action_name(CornerAction action);
+const char* corner_action_label(CornerAction action);
 CornerAction corner_action_from_string(const std::string& name);
 
 struct GestureConfig {
@@ -33,6 +40,7 @@ struct GestureConfig {
     int height = 1680;
     int corner_size = 140;
     int swipe_threshold = 80;
+    int corner_hold_ms = 500;
     int unlock_long_press_ms = 600;
     int power_hold_ms = 2000;
     std::array<CornerAction, 4> corners = {
@@ -40,6 +48,12 @@ struct GestureConfig {
         CornerAction::ToggleTouchLock,  // TopRight
         CornerAction::BrightnessDown,   // BottomLeft
         CornerAction::BrightnessUp,     // BottomRight
+    };
+    std::array<CornerAction, 4> corner_holds = {
+        CornerAction::ToggleFrontlight,  // TopLeft
+        CornerAction::ToggleTouchLock,   // TopRight
+        CornerAction::BookmarkPage,      // BottomLeft
+        CornerAction::FullRefresh,       // BottomRight
     };
 };
 
@@ -51,6 +65,10 @@ enum class UiActionType {
     TapPoint,
     ToggleDarkMode,
     ToggleTouchLock,
+    ToggleFrontlight,
+    BookmarkPage,
+    OpenToc,
+    ToggleWifi,
     BrightnessUp,
     BrightnessDown,
     FullRefresh,
@@ -84,6 +102,8 @@ public:
 
     void set_corner_action(CornerSlot slot, CornerAction action);
     CornerAction corner_action(CornerSlot slot) const;
+    void set_corner_hold_action(CornerSlot slot, CornerAction action);
+    CornerAction corner_hold_action(CornerSlot slot) const;
 
     // Interpret a raw input event into a semantic UI action.
     // While touch_locked() is true:
@@ -92,6 +112,8 @@ public:
     //  - Long-pressing (>= unlock_long_press_ms) on the ToggleTouchLock corner unlocks touch.
     UiAction process(const InputEvent& ev);
     UiAction check_timers(uint64_t now_ms);
+
+    static UiActionType action_type_for_corner(CornerAction ca);
 
 private:
     int hit_test_corner(int x, int y) const;

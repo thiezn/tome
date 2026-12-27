@@ -5,6 +5,7 @@
 #include "hal/frontlight.hpp"
 #include "hal/input.hpp"
 #include "hal/power_wifi.hpp"
+#include "hal/ssh_service.hpp"
 
 #include <deque>
 #include <string>
@@ -27,6 +28,13 @@ public:
     bool dark_mode() const override { return dark_mode_; }
     void set_dark_mode(bool enabled) override;
 
+    int rotation() const override { return rotation_; }
+    void set_rotation(int degrees) override {
+        int r = ((degrees % 360) + 360) % 360;
+        if (r == 90 || r == 180 || r == 270) rotation_ = r;
+        else rotation_ = 0;
+    }
+
     int full_refresh_interval() const override { return full_refresh_interval_; }
     void set_full_refresh_interval(int turns) override {
         full_refresh_interval_ = turns > 0 ? turns : 1;
@@ -47,6 +55,7 @@ protected:
     int height_;
     int dpi_;
     bool dark_mode_ = false;
+    int rotation_ = 0;
     int full_refresh_interval_ = 8;
     std::vector<uint32_t> buffer_;
     std::vector<uint32_t> presented_;
@@ -103,6 +112,10 @@ public:
     void set_now_ms(uint64_t now_ms) { last_now_ms_ = now_ms; }
 
     WifiState wifi_state() const override { return state_; }
+    std::string ip_address() const override {
+        return (state_ == WifiState::Connected) ? "192.168.1.42" : "";
+    }
+    std::string connected_ssid() const override { return connected_ssid_; }
     std::vector<WifiNetwork> scan_networks() override;
     bool connect(const std::string& ssid, const std::string& psk) override;
 
@@ -132,7 +145,6 @@ public:
     int suspend_count() const { return suspend_count_; }
     int wifi_enable_count() const { return enable_count_; }
     int wifi_disable_count() const { return disable_count_; }
-    const std::string& connected_ssid() const { return connected_ssid_; }
 
 private:
     WifiState state_ = WifiState::Off;
@@ -170,6 +182,32 @@ public:
 private:
     bool powered_ = false;
     std::vector<BtDevice> devices_;
+};
+
+class MockSshService : public SshServiceHAL {
+public:
+    bool is_running() const override { return running_; }
+    bool start() override { running_ = true; return true; }
+    bool stop() override { running_ = false; return true; }
+
+    int port() const override { return port_; }
+    void set_port(int port) override { port_ = (port > 0 && port < 65536) ? port : 2222; }
+
+    SshAuthMode auth_mode() const override { return auth_mode_; }
+    void set_auth_mode(SshAuthMode mode) override { auth_mode_ = mode; }
+
+    std::string local_ip() const override { return running_ ? "192.168.1.42" : ""; }
+    int authorized_keys_count() const override { return auth_keys_; }
+    void set_authorized_keys_count(int n) { auth_keys_ = n; }
+    std::string status_detail() const override {
+        return running_ ? ("dropbear running on :" + std::to_string(port_)) : "Stopped";
+    }
+
+private:
+    bool running_ = false;
+    int port_ = 2222;
+    SshAuthMode auth_mode_ = SshAuthMode::KeyOnly;
+    int auth_keys_ = 1;
 };
 
 }  // namespace tome::hal::mock

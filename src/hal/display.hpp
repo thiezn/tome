@@ -21,6 +21,9 @@ public:
     virtual bool dark_mode() const = 0;
     virtual void set_dark_mode(bool enabled) = 0;
 
+    virtual int rotation() const { return 0; }
+    virtual void set_rotation(int degrees) { (void)degrees; }
+
     virtual int full_refresh_interval() const = 0;
     virtual void set_full_refresh_interval(int turns) = 0;
 

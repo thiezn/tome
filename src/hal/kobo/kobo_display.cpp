@@ -164,6 +164,11 @@ void KoboDisplay::set_dark_mode(bool enabled) {
     flush_full(RefreshMode::FullCleanup);
 }
 
+void KoboDisplay::set_rotation(int degrees) {
+    int r = ((degrees % 360) + 360) % 360;
+    rotation_ = (r == 90 || r == 180 || r == 270) ? r : 0;
+}
+
 void KoboDisplay::clear(uint8_t gray) {
     uint32_t px = (static_cast<uint32_t>(gray) << 16) |
                   (static_cast<uint32_t>(gray) << 8) |

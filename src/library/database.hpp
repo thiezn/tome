@@ -45,6 +45,21 @@ struct OpdsCatalogRecord {
     std::string password;
 };
 
+struct SavedWifiNetwork {
+    std::string ssid;
+    std::string psk;
+    int64_t last_connected_at = 0;
+};
+
+struct BookmarkRecord {
+    int64_t id = 0;
+    int64_t book_id = 0;
+    std::size_t chapter_idx = 0;
+    std::size_t page_idx = 0;
+    std::string label;
+    int64_t created_at = 0;
+};
+
 class Database {
 public:
     Database() = default;
@@ -90,6 +105,19 @@ public:
     int64_t upsert_opds_catalog(const OpdsCatalogRecord& catalog);
     std::vector<OpdsCatalogRecord> list_opds_catalogs() const;
     bool delete_opds_catalog(int64_t id);
+
+    // Remembered Wi-Fi networks
+    bool save_wifi_network(const std::string& ssid, const std::string& psk);
+    std::vector<SavedWifiNetwork> list_saved_wifi() const;
+    bool get_wifi_psk(const std::string& ssid, std::string& out_psk) const;
+    bool forget_wifi_network(const std::string& ssid);
+
+    // Bookmarks
+    bool add_bookmark(int64_t book_id, std::size_t chapter_idx, std::size_t page_idx,
+                      const std::string& label);
+    bool remove_bookmark(int64_t book_id, std::size_t chapter_idx, std::size_t page_idx);
+    bool has_bookmark(int64_t book_id, std::size_t chapter_idx, std::size_t page_idx) const;
+    std::vector<BookmarkRecord> list_bookmarks(int64_t book_id) const;
 
 private:
     bool exec(const char* sql);

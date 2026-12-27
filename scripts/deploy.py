@@ -3,6 +3,15 @@
 
 Designed for Kobo Libra Colour (MT8113). Strictly preserves existing KOReader
 installations, existing NickelMenu configs, and user EPUB/PDF books.
+
+Features:
+- Unified ARMv7hf Docker toolchain (`tome-armhf`) with ccache incremental builds.
+- Builds latest Dropbear SSH static ARMv7hf binaries (`dropbear`, `dropbearkey`, `scp`)
+  using Kobo-friendly configure flags adapted from obynio/kobopatch-ssh, and installs
+  them to `.adds/tome/bin/` if not already present on the device.
+- SHA-256 deduplicated USB writes (`[UNCHANGED]` skips rewriting identical files).
+- Auto-seeds `.adds/tome/ssh/authorized_keys` from `~/.ssh/id_ed25519.pub` or
+  `~/.ssh/id_rsa.pub` if missing on the device.
 """
 
 from __future__ import annotations
@@ -13,6 +22,7 @@ import io
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tarfile
 import time
@@ -20,6 +30,9 @@ import time
 
 VERSION = "0.1.0"
 REPO_ROOT = Path(__file__).resolve().parent.parent
+DROPBEAR_BINARIES = ("dropbear", "dropbearkey", "scp")
+TOOLCHAIN_IMAGE = "tome-armhf"
+TOOLCHAIN_DOCKERFILE = REPO_ROOT / "docker" / "Dockerfile.kobo-armhf"
 
 # Paths we must NEVER modify or delete on the device.
 PROTECTED_PREFIXES = (
@@ -106,9 +119,14 @@ def assert_safe_relpath(rel: str) -> None:
             raise RuntimeError(f"Refusing to touch protected KOReader path: {norm}")
 
 
-def safe_copy_verify(src: Path, dst: Path, rel_label: str, dry_run: bool, mode: int | None = None) -> str:
+def safe_copy_verify(
+    src: Path, dst: Path, rel_label: str, dry_run: bool, mode: int | None = None
+) -> str:
     assert_safe_relpath(rel_label)
     src_hash = sha256_file(src)
+    if dst.is_file() and sha256_file(dst) == src_hash:
+        print(f"[UNCHANGED] {rel_label} (sha256={src_hash[:12]}...)")
+        return src_hash
     if dry_run:
         print(f"[DRY-RUN] copy {src} -> {dst} (sha256={src_hash[:12]}...)")
         return src_hash
@@ -123,12 +141,134 @@ def safe_copy_verify(src: Path, dst: Path, rel_label: str, dry_run: bool, mode: 
     return dst_hash
 
 
+def ensure_docker_image(force_rebuild: bool = False) -> bool:
+    """Build the unified `tome-armhf` image only when missing or Dockerfile hash changed."""
+    if not TOOLCHAIN_DOCKERFILE.is_file():
+        print(f"Error: missing {TOOLCHAIN_DOCKERFILE}", file=sys.stderr)
+        return False
+
+    df_hash = sha256_file(TOOLCHAIN_DOCKERFILE)[:16]
+    if not force_rebuild:
+        proc = subprocess.run(
+            [
+                "docker",
+                "image",
+                "inspect",
+                "--format",
+                '{{ index .Config.Labels "tome.dockerfile.sha256" }}',
+                TOOLCHAIN_IMAGE,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode == 0 and proc.stdout.strip() == df_hash:
+            print(f"[SKIP] Docker image {TOOLCHAIN_IMAGE} is up to date ({df_hash})")
+            return True
+
+    print(f"[BUILD] Building unified Docker toolchain image {TOOLCHAIN_IMAGE} ({df_hash}) ...")
+    rc = subprocess.call(
+        [
+            "docker",
+            "build",
+            "--label",
+            f"tome.dockerfile.sha256={df_hash}",
+            "-f",
+            str(TOOLCHAIN_DOCKERFILE),
+            "-t",
+            TOOLCHAIN_IMAGE,
+            str(REPO_ROOT),
+        ]
+    )
+    return rc == 0
+
+
+def build_tome_armhf() -> bool:
+    """Incrementally cross-compile Tome ARMv7hf binary using ccache inside `tome-armhf`."""
+    if not ensure_docker_image():
+        return False
+    print("[BUILD] Cross-compiling Tome ARMv7hf (ccache incremental) ...")
+    rc = subprocess.call(
+        ["docker", "run", "--rm", "-v", f"{REPO_ROOT}:/src", TOOLCHAIN_IMAGE]
+    )
+    return rc == 0
+
+
+def build_dropbear_kobo(out_dir: Path, rebuild: bool = False) -> bool:
+    """Build statically linked latest Dropbear ARMv7hf binaries inside `tome-armhf`."""
+    have_all = all((out_dir / name).is_file() for name in DROPBEAR_BINARIES)
+    if have_all and not rebuild:
+        ver_file = out_dir / "DROPBEAR_VERSION"
+        ver = ver_file.read_text(encoding="utf-8").strip() if ver_file.is_file() else "unknown"
+        print(f"[SKIP] Using cached Dropbear ({ver}) in {out_dir}")
+        return True
+
+    if not ensure_docker_image():
+        return False
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[BUILD] Cross-compiling latest Dropbear ARMv7hf binaries into {out_dir} ...")
+    rc = subprocess.call(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--entrypoint",
+            "/build-dropbear.sh",
+            "-v",
+            f"{out_dir.resolve()}:/out",
+            TOOLCHAIN_IMAGE,
+        ]
+    )
+    if rc != 0:
+        print("Error: Dropbear cross-compilation failed.", file=sys.stderr)
+        return False
+
+    missing = [name for name in DROPBEAR_BINARIES if not (out_dir / name).is_file()]
+    if missing:
+        print(f"Error: Dropbear build did not produce: {', '.join(missing)}", file=sys.stderr)
+        return False
+
+    ver_file = out_dir / "DROPBEAR_VERSION"
+    ver = ver_file.read_text(encoding="utf-8").strip() if ver_file.is_file() else "unknown"
+    print(f"[OK] Built Dropbear {ver} into {out_dir}")
+    return True
+
+
+def seed_authorized_keys(target: Path, dry_run: bool) -> None:
+    """Seed .adds/tome/ssh/authorized_keys from host SSH public key if missing on device."""
+    auth_keys = target / ".adds" / "tome" / "ssh" / "authorized_keys"
+    if auth_keys.is_file():
+        return
+    ssh_dir = Path.home() / ".ssh"
+    for cand_name in ("id_ed25519.pub", "id_rsa.pub"):
+        pub = ssh_dir / cand_name
+        if pub.is_file():
+            if dry_run:
+                print(f"[DRY-RUN] seed {pub} -> {auth_keys}")
+            else:
+                auth_keys.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(pub, auth_keys)
+                os.chmod(auth_keys, 0o600)
+                print(f"[OK] Seeded SSH key from {cand_name} -> .adds/tome/ssh/authorized_keys")
+            return
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Package and safely deploy Tome to Kobo Libra Colour.")
+    parser = argparse.ArgumentParser(
+        description="Build, package, and safely deploy Tome (+ Dropbear SSH) to Kobo Libra Colour."
+    )
     parser.add_argument("--target", type=Path, help="Path to mounted Kobo volume (auto-detected if omitted).")
     parser.add_argument("--binary", type=Path, help="Path to compiled tome binary (defaults to build-arm/tome).")
+    parser.add_argument("--build", action="store_true",
+                        help="Cross-compile Tome ARMv7hf binary via unified Docker image before deploying.")
     parser.add_argument("--lib-dir", type=Path, default=REPO_ROOT / "dist" / "kobo-lib",
                         help="Optional directory of ARM shared libraries to bundle.")
+    parser.add_argument("--dropbear-dir", type=Path, default=REPO_ROOT / "dist" / "kobo-bin",
+                        help="Directory to cache/load built Dropbear ARMv7hf binaries.")
+    parser.add_argument("--skip-dropbear", action="store_true",
+                        help="Skip building and installing Dropbear SSH binaries.")
+    parser.add_argument("--rebuild-dropbear", action="store_true",
+                        help="Force rebuilding and reinstalling Dropbear SSH binaries.")
     parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "dist",
                         help="Output directory for generated KoboRoot.tgz.")
     parser.add_argument("--package-only", action="store_true",
@@ -138,10 +278,15 @@ def main() -> int:
     args = parser.parse_args()
 
     tome_sh = REPO_ROOT / "kobo" / "tome.sh"
+    tome_ctl = REPO_ROOT / "kobo" / "tome-ctl.sh"
     nm_entry = REPO_ROOT / "kobo" / "nickelmenu_tome"
     if not tome_sh.is_file() or not nm_entry.is_file():
         print("Error: missing kobo/tome.sh or kobo/nickelmenu_tome", file=sys.stderr)
         return 1
+
+    if args.build and not build_tome_armhf():
+        print("Error: ARMv7hf Tome cross-compilation failed.", file=sys.stderr)
+        return 2
 
     binary_path = args.binary
     if binary_path is None:
@@ -152,9 +297,7 @@ def main() -> int:
     if not binary_path.is_file():
         print(
             f"Error: binary not found at {binary_path}.\n"
-            "Build ARMv7 binary first with:\n"
-            "  docker build -f docker/Dockerfile.kobo-armhf -t tome-armhf .\n"
-            "  docker run --rm -v \"$PWD:/src\" tome-armhf",
+            "Pass --build to cross-compile automatically via Docker.",
             file=sys.stderr,
         )
         return 2
@@ -164,6 +307,9 @@ def main() -> int:
     print(f"[PACKAGED] {out_tgz} (sha256={tgz_hash[:12]}...)")
 
     if args.package_only:
+        if not args.skip_dropbear:
+            if not build_dropbear_kobo(args.dropbear_dir, rebuild=args.rebuild_dropbear):
+                return 4
         print("Package-only mode complete; no device was modified.")
         return 0
 
@@ -184,10 +330,35 @@ def main() -> int:
                      ".adds/tome/bin/tome", args.dry_run, mode=0o755)
     safe_copy_verify(tome_sh, target / ".adds" / "tome" / "tome.sh",
                      ".adds/tome/tome.sh", args.dry_run, mode=0o755)
+    if tome_ctl.is_file():
+        safe_copy_verify(tome_ctl, target / ".adds" / "tome" / "tome-ctl.sh",
+                         ".adds/tome/tome-ctl.sh", args.dry_run, mode=0o755)
     safe_copy_verify(nm_entry, target / ".adds" / "nm" / "tome",
                      ".adds/nm/tome", args.dry_run, mode=0o644)
 
-    # Optionally copy ARM shared libs if present.
+    # Build and install Dropbear SSH server binaries if not already present on device.
+    if not args.skip_dropbear:
+        dev_bin_dir = target / ".adds" / "tome" / "bin"
+        dropbear_present = (
+            (dev_bin_dir / "dropbear").is_file()
+            and (dev_bin_dir / "dropbearkey").is_file()
+        )
+        if dropbear_present and not args.rebuild_dropbear:
+            print("[SKIP] Dropbear already present on device (.adds/tome/bin/dropbear).")
+        else:
+            if not build_dropbear_kobo(args.dropbear_dir, rebuild=args.rebuild_dropbear):
+                return 4
+            for name in DROPBEAR_BINARIES:
+                rel = f".adds/tome/bin/{name}"
+                safe_copy_verify(args.dropbear_dir / name, target / rel, rel,
+                                 args.dry_run, mode=0o755)
+            ver_file = args.dropbear_dir / "DROPBEAR_VERSION"
+            if ver_file.is_file():
+                rel = ".adds/tome/ssh/DROPBEAR_VERSION"
+                safe_copy_verify(ver_file, target / rel, rel, args.dry_run, mode=0o644)
+        seed_authorized_keys(target, args.dry_run)
+
+    # Sync ARM shared libs (SHA-256 skips unchanged files for fast USB deploys).
     if args.lib_dir.is_dir():
         for lib_file in sorted(args.lib_dir.iterdir()):
             if lib_file.is_file():
@@ -208,7 +379,7 @@ def main() -> int:
     print("  1. Safely eject your Kobo Libra Colour from USB.")
     print("  2. Kobo will apply .kobo/KoboRoot.tgz and reboot into Nickel.")
     print("  3. Open NickelMenu -> Launch Tome (KOReader & EPUBs remain untouched).")
-    print("  4. Use 'Exit to Nickel' or 'Reboot to Nickel' inside Tome's menu to return.")
+    print("  4. Enable Settings -> Connectivity -> SSH Daemon to connect over port 2222.")
     return 0
 
 

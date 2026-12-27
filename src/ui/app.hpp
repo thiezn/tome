@@ -6,11 +6,15 @@
 #include "hal/frontlight.hpp"
 #include "hal/gesture.hpp"
 #include "hal/input.hpp"
+#include "hal/mock/mock_hal.hpp"
 #include "hal/power_wifi.hpp"
+#include "hal/ssh_service.hpp"
 #include "layout/paginator.hpp"
 #include "library/database.hpp"
 #include "net/opds_client.hpp"
 #include "render/font_manager.hpp"
+#include "ui/components.hpp"
+#include "ui/settings_view.hpp"
 
 #include <memory>
 #include <string>
@@ -23,6 +27,7 @@ enum class AppView {
     Library,
     Settings,
     Opds,
+    Toc,
     Usbms
 };
 
@@ -41,7 +46,8 @@ public:
         hal::FrontlightHAL& frontlight,
         hal::PowerWifiHAL& power_wifi,
         hal::BluetoothHAL& bluetooth,
-        AppConfig config = {});
+        AppConfig config = {},
+        hal::SshServiceHAL* ssh_service = nullptr);
 
     bool init();
     bool open_book(const std::string& path);
@@ -53,10 +59,7 @@ public:
 
     // Inspection helpers for offline tests and screenshot generation
     AppView current_view() const { return view_; }
-    void set_view(AppView v) {
-        view_ = v;
-        gestures_.set_ui_mode(view_ != AppView::Reader);
-    }
+    void set_view(AppView v);
     std::size_t current_chapter() const { return chapter_idx_; }
     std::size_t current_page() const { return page_idx_; }
     std::size_t chapter_page_count() const;
@@ -66,9 +69,14 @@ public:
     const std::vector<library::CategorySummary>& categories() const { return categories_; }
     const layout::LayoutConfig& layout_config() const { return layout_cfg_; }
     const std::string& last_toast() const { return toast_text_; }
+    hal::OrientationLock orientation_lock() const { return orientation_lock_; }
+    int screen_rotation() const { return screen_rotation_; }
+    bool auto_rotation() const { return auto_rotation_; }
 
     hal::GestureRecognizer& gestures() { return gestures_; }
     library::Database& database() { return db_; }
+    SettingsView& settings_view() { return *settings_view_; }
+    hal::SshServiceHAL& ssh_service() { return *ssh_service_; }
 
     void set_font_size(float pt);
     void set_font_family(render::FontFamily fam);
@@ -76,22 +84,32 @@ public:
     void prev_page();
     void toggle_dark_mode();
     void toggle_touch_lock();
+    void toggle_frontlight();
+    void toggle_bookmark();
+    void open_toc();
+    void toggle_wifi();
+    void toggle_bluetooth();
+    void set_orientation_lock(hal::OrientationLock lock);
+    void set_screen_rotation(int deg, bool auto_rot);
     void toggle_standby();
     void trigger_power_off();
     void step_brightness(int delta);
     void step_warmth(int delta);
+    void execute_corner_action(hal::CornerAction action);
 
 private:
+    void wire_settings_callbacks();
     void load_settings();
     void save_settings();
     void save_current_book_state();
     void refresh_library_lists();
     void repaginate_current_chapter();
     void render_sleep_screen(const std::string& headline, const std::string& subtitle);
-    void render_reader();
+    void render_reader(bool flush_display = true);
     void render_library();
     void render_settings();
     void render_opds();
+    void render_toc();
     void render_usbms();
     void draw_toast(render::Canvas& canvas);
     void show_toast(const std::string& text);
@@ -104,6 +122,8 @@ private:
     hal::FrontlightHAL& frontlight_;
     hal::PowerWifiHAL& power_wifi_;
     hal::BluetoothHAL& bluetooth_;
+    std::unique_ptr<hal::mock::MockSshService> owned_ssh_;
+    hal::SshServiceHAL* ssh_service_ = nullptr;
     AppConfig config_;
 
     hal::GestureRecognizer gestures_;
@@ -112,11 +132,15 @@ private:
     layout::PageRenderCache page_cache_{3};
     library::Database db_;
     net::OpdsClient opds_;
+    std::unique_ptr<SettingsView> settings_view_;
+    HitRegistry toc_hits_{};
 
     AppView view_ = AppView::Library;
+    AppView return_view_ = AppView::Library;
     AppView last_rendered_view_ = AppView::Usbms;  // sentinel so first render forces FullCleanup
     std::string last_rendered_category_ = "__INIT__";
     std::size_t library_page_ = 0;
+    int toc_page_ = 0;
     std::string current_category_;  // empty = folder list, "__ALL__" = all books, else folder name
     std::vector<library::CategorySummary> categories_;
     std::vector<library::BookRecord> books_;
@@ -127,6 +151,11 @@ private:
     std::size_t page_idx_ = 0;
     layout::LayoutConfig layout_cfg_{};
     layout::ChapterLayout chapter_layout_{};
+
+    hal::OrientationLock orientation_lock_ = hal::OrientationLock::Unlocked;
+    int screen_rotation_ = 0;
+    bool auto_rotation_ = false;
+    int saved_frontlight_brightness_ = 40;
 
     std::string toast_text_;
     uint64_t toast_until_ms_ = 0;

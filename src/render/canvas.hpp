@@ -19,6 +19,11 @@ public:
     void fill(uint32_t color);
     void fill_rect(const hal::Rect& r, uint32_t color);
     void draw_rect(const hal::Rect& r, uint32_t color, int thickness = 2);
+    void fill_rounded_rect(const hal::Rect& r, int radius, uint32_t color);
+    void draw_rounded_rect(const hal::Rect& r, int radius, uint32_t color, int thickness = 2);
+    void fill_circle(int cx, int cy, int r, uint32_t color);
+    void draw_circle(int cx, int cy, int r, uint32_t color, int thickness = 2);
+    void draw_line(int x0, int y0, int x1, int y1, uint32_t color, int thickness = 2);
     void draw_hline(int x, int y, int w, uint32_t color, int thickness = 1);
     void draw_vline(int x, int y, int h, uint32_t color, int thickness = 1);
 
@@ -27,6 +32,11 @@ public:
                           uint32_t fg_color);
     float draw_text(float x, float baseline_y, const std::string& utf8, FontManager& fonts,
                     FontFamily family, FontStyle style, int size_px, uint32_t fg_color);
+    void draw_text_centered(const hal::Rect& box, const std::string& utf8, FontManager& fonts,
+                            FontFamily family, FontStyle style, int size_px, uint32_t fg_color);
+    void draw_text_elided(float x, float baseline_y, float max_w, const std::string& utf8,
+                          FontManager& fonts, FontFamily family, FontStyle style, int size_px,
+                          uint32_t fg_color);
 
     void blit_rgba(const hal::Rect& dst, const uint8_t* rgba_src, int src_w, int src_h);
 

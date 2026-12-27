@@ -656,9 +656,14 @@ void test_kobo_monza_touch_replay() {
     while (input.poll_event(ev, 0)) app.handle_event(ev);
     CHECK(app.current_view() == tome::ui::AppView::Settings);
 
-    // Tap [Back] -> returns to Library
-    input.push_tap(1100, 85, 300);
-    while (input.poll_event(ev, 0)) app.handle_event(ev);
+    // Tap [ <- Library ] -> returns to Library
+    app.render();
+    const auto* lib_btn = app.settings_view().find_hit_tag("topbar_library");
+    CHECK(lib_btn != nullptr);
+    if (lib_btn) {
+        input.push_tap(lib_btn->x + lib_btn->w / 2, lib_btn->y + lib_btn->h / 2, 300);
+        while (input.poll_event(ev, 0)) app.handle_event(ev);
+    }
     CHECK(app.current_view() == tome::ui::AppView::Library);
 
     // Tap folder row 0 ("SciFi") -> tap book row 0 -> opens Reader
@@ -668,6 +673,299 @@ void test_kobo_monza_touch_replay() {
     input.push_tap(300, 220, 700);
     while (input.poll_event(ev, 0)) app.handle_event(ev);
     CHECK(app.current_view() == tome::ui::AppView::Reader);
+
+    fs::remove_all(dir);
+}
+
+static bool tap_settings_tag(tome::ui::App& app, tome::hal::mock::MockInput& input,
+                             const std::string& tag, uint64_t ts) {
+    app.render();
+    const auto* r = app.settings_view().find_hit_tag(tag);
+    if (!r) return false;
+    input.push_tap(r->x + r->w / 2, r->y + r->h / 2, ts);
+    tome::hal::InputEvent ev;
+    while (input.poll_event(ev, 0)) app.handle_event(ev);
+    return true;
+}
+
+void test_settings_overlay_and_navigation() {
+    fs::path dir = make_temp_dir("set_nav");
+    fs::path book = dir / "novel.txt";
+    {
+        std::ofstream(book) << "Chapter One\n\nSome text to read on Kobo Libra Colour.\n\nMore text.";
+    }
+    tome::hal::mock::MockDisplay disp(1264, 1680, 300);
+    tome::hal::mock::MockInput input;
+    tome::hal::mock::MockFrontlight light;
+    tome::hal::mock::MockPowerWifi wifi;
+    tome::hal::mock::MockBluetooth bt;
+    tome::ui::AppConfig cfg;
+    cfg.library_dir = dir.string();
+    cfg.data_dir = (dir / "data").string();
+    cfg.initial_book = book.string();
+
+    tome::ui::App app(disp, input, light, wifi, bt, cfg);
+    CHECK(app.init());
+    CHECK(app.current_view() == tome::ui::AppView::Reader);
+
+    // Top 15% activation zone opens Settings overlay
+    input.push_tap(632, 120, 100);
+    tome::hal::InputEvent ev;
+    while (input.poll_event(ev, 0)) app.handle_event(ev);
+    CHECK(app.current_view() == tome::ui::AppView::Settings);
+    CHECK(app.settings_view().overlay_mode() == true);
+
+    // Tap exposed reading area below overlay (y >= 82% of 1680 = 1377) dismisses to Reader
+    app.render();
+    input.push_tap(632, 1520, 300);
+    while (input.poll_event(ev, 0)) app.handle_event(ev);
+    CHECK(app.current_view() == tome::ui::AppView::Reader);
+
+    // Reopen Settings via top 15%
+    input.push_tap(632, 100, 500);
+    while (input.poll_event(ev, 0)) app.handle_event(ev);
+    CHECK(app.current_view() == tome::ui::AppView::Settings);
+
+    // Top bar quick toggles for Wi-Fi and Bluetooth
+    CHECK(wifi.wifi_state() == tome::hal::WifiState::Off);
+    CHECK(tap_settings_tag(app, input, "topbar_wifi", 700));
+    CHECK(wifi.wifi_state() == tome::hal::WifiState::Connected);
+    CHECK(tap_settings_tag(app, input, "topbar_bt", 800));
+    CHECK(bt.is_powered() == true);
+
+    // Stateful breadcrumb page memory: go to Interface page 2, push a sub-menu, then pop back
+    CHECK(tap_settings_tag(app, input, "tab_interface", 900));
+    CHECK(app.settings_view().current_page() == 0);
+    CHECK(tap_settings_tag(app, input, "iface_page_next", 1000));
+    CHECK(app.settings_view().current_page() == 1);
+    // Simulate entering a sub-menu from page 1 and returning via breadcrumb
+    app.settings_view().push_route(tome::ui::SettingsRoute::CornerConfig, "Top-Left Corner", 0, 0);
+    CHECK(app.settings_view().current_page() == 0);
+    CHECK(tap_settings_tag(app, input, "crumb_1", 1100));
+    CHECK(app.settings_view().current_route() == tome::ui::SettingsRoute::Interface);
+    CHECK(app.settings_view().current_page() == 1);
+
+    // Also test Display -> Connectivity -> Wi-Fi -> crumb_0 restores Connectivity
+    CHECK(tap_settings_tag(app, input, "tab_connectivity", 1200));
+    CHECK(tap_settings_tag(app, input, "conn_wifi", 1300));
+    CHECK(app.settings_view().current_route() == tome::ui::SettingsRoute::Wifi);
+    CHECK(tap_settings_tag(app, input, "crumb_1", 1400));
+    CHECK(app.settings_view().current_route() == tome::ui::SettingsRoute::Connectivity);
+
+    // Leading [ <- Library ] exits reader to Library
+    CHECK(tap_settings_tag(app, input, "topbar_library", 1500));
+    CHECK(app.current_view() == tome::ui::AppView::Library);
+
+    fs::remove_all(dir);
+}
+
+void test_settings_display_controls() {
+    fs::path dir = make_temp_dir("set_disp");
+    fs::path book = dir / "book.txt";
+    { std::ofstream(book) << "Typography sample text repeated across pages."; }
+    tome::hal::mock::MockDisplay disp(1264, 1680, 300);
+    tome::hal::mock::MockInput input;
+    tome::hal::mock::MockFrontlight light;
+    tome::hal::mock::MockPowerWifi wifi;
+    tome::hal::mock::MockBluetooth bt;
+    tome::ui::AppConfig cfg;
+    cfg.library_dir = dir.string();
+    cfg.data_dir = (dir / "data").string();
+    cfg.initial_book = book.string();
+
+    tome::ui::App app(disp, input, light, wifi, bt, cfg);
+    CHECK(app.init());
+    app.set_view(tome::ui::AppView::Settings);
+    app.settings_view().open(tome::ui::SettingsTab::Display);
+
+    int b0 = light.brightness();
+    CHECK(tap_settings_tag(app, input, "disp_bright_plus", 100));
+    CHECK(light.brightness() == std::min(100, b0 + 10));
+    CHECK(tap_settings_tag(app, input, "disp_bright_minus", 200));
+    CHECK(light.brightness() == b0);
+
+    int w0 = light.warmth();
+    CHECK(tap_settings_tag(app, input, "disp_warmth_plus", 300));
+    CHECK(light.warmth() == std::min(100, w0 + 10));
+
+    CHECK(tap_settings_tag(app, input, "disp_font_fam_2", 400));
+    CHECK(app.layout_config().body_font == tome::render::FontFamily::Mono);
+
+    float fs0 = app.layout_config().font_size_pt;
+    CHECK(tap_settings_tag(app, input, "disp_font_size_plus", 500));
+    CHECK(std::fabs(app.layout_config().font_size_pt - (fs0 + 2.0f)) < 0.01f);
+
+    // Go to Display page 2 for Screen Mode, Orientation Lock, Rotation
+    CHECK(tap_settings_tag(app, input, "disp_page_next", 600));
+    CHECK(tap_settings_tag(app, input, "disp_mode_1", 700));
+    CHECK(disp.dark_mode() == true);
+    CHECK(tap_settings_tag(app, input, "disp_orient_1", 800));
+    CHECK(app.orientation_lock() == tome::hal::OrientationLock::Landscape);
+    CHECK(tap_settings_tag(app, input, "disp_rot_2", 900));
+    CHECK(app.screen_rotation() == 180);
+    CHECK(disp.rotation() == 180);
+    CHECK(app.auto_rotation() == false);
+    CHECK(tap_settings_tag(app, input, "disp_rot_4", 1000));
+    CHECK(app.auto_rotation() == true);
+
+    fs::remove_all(dir);
+}
+
+void test_settings_connectivity_and_ssh() {
+    fs::path dir = make_temp_dir("set_conn");
+    tome::hal::mock::MockDisplay disp(1264, 1680, 300);
+    tome::hal::mock::MockInput input;
+    tome::hal::mock::MockFrontlight light;
+    tome::hal::mock::MockPowerWifi wifi;
+    tome::hal::mock::MockBluetooth bt;
+    tome::ui::AppConfig cfg;
+    cfg.library_dir = dir.string();
+    cfg.data_dir = (dir / "data").string();
+
+    tome::ui::App app(disp, input, light, wifi, bt, cfg);
+    CHECK(app.init());
+    app.set_view(tome::ui::AppView::Settings);
+    app.settings_view().open(tome::ui::SettingsTab::Connectivity);
+
+    // Wi-Fi submenu: toggle on, scan, paginate, save & forget network, idle timer
+    CHECK(tap_settings_tag(app, input, "conn_wifi", 100));
+    CHECK(tap_settings_tag(app, input, "wifi_power", 200));
+    CHECK(tap_settings_tag(app, input, "wifi_scan", 300));
+    CHECK(tap_settings_tag(app, input, "wifi_timer_plus", 400));
+    CHECK(app.settings_view().state().wifi_idle_timeout_sec == 120);
+    CHECK(app.database().save_wifi_network("TestSavedNet", "secret123"));
+    std::string psk;
+    CHECK(app.database().get_wifi_psk("TestSavedNet", psk) && psk == "secret123");
+    CHECK(app.database().forget_wifi_network("TestSavedNet"));
+    CHECK(!app.database().get_wifi_psk("TestSavedNet", psk));
+
+    // Bluetooth + 8BitDo Micro configurator & Test Mode
+    CHECK(tap_settings_tag(app, input, "crumb_1", 500));
+    CHECK(tap_settings_tag(app, input, "conn_bt", 600));
+    CHECK(tap_settings_tag(app, input, "bt_power", 700));
+    CHECK(bt.is_powered() == true);
+    CHECK(tap_settings_tag(app, input, "bt_8bitdo_open", 800));
+    CHECK(app.settings_view().current_route() == tome::ui::SettingsRoute::BluetoothController);
+    CHECK(tap_settings_tag(app, input, "bt8_test_mode", 900));
+    CHECK(app.settings_view().bt_test_mode() == true);
+
+    // Simulate 8BitDo Micro 'A' button press (raw code 304) in Test Mode
+    app.handle_event({tome::hal::InputEventType::BluetoothHidKey, 0, 0, 0,
+                      tome::hal::KeyCode::BtNext, 304, 1000});
+    CHECK(app.settings_view().last_pressed_bt_button() == tome::hal::Bt8BitDoButton::A);
+    CHECK(app.settings_view().selected_bt_button() == tome::hal::Bt8BitDoButton::A);
+
+    // Reassign A button to BookmarkPage (index 5 in selectable_actions -> page 1)
+    CHECK(tap_settings_tag(app, input, "bt8_page_next", 1100));
+    CHECK(tap_settings_tag(app, input, "bt8_act_5", 1200));
+    CHECK(app.settings_view().state().bt8bitdo_map[static_cast<std::size_t>(tome::hal::Bt8BitDoButton::A)] ==
+          tome::hal::CornerAction::BookmarkPage);
+
+    // SSH Daemon submenu: toggle ON keeps Wi-Fi alive, auth mode & port toggles
+    CHECK(tap_settings_tag(app, input, "crumb_1", 1300));
+    CHECK(tap_settings_tag(app, input, "conn_ssh", 1400));
+    CHECK(tap_settings_tag(app, input, "ssh_toggle", 1500));
+    CHECK(app.ssh_service().is_running() == true);
+    CHECK(wifi.wifi_state() == tome::hal::WifiState::Connected);
+    CHECK(tap_settings_tag(app, input, "ssh_auth_1", 1600));
+    CHECK(app.ssh_service().auth_mode() == tome::hal::SshAuthMode::PasswordAndKey);
+    CHECK(tap_settings_tag(app, input, "ssh_port_1", 1700));
+    CHECK(app.ssh_service().port() == 22);
+    CHECK(tap_settings_tag(app, input, "ssh_toggle", 1800));
+    CHECK(app.ssh_service().is_running() == false);
+
+    // Network Advanced pagination & toggle
+    CHECK(tap_settings_tag(app, input, "crumb_1", 1900));
+    CHECK(tap_settings_tag(app, input, "conn_net", 2000));
+    CHECK(tap_settings_tag(app, input, "net_ip_mode", 2100));
+    CHECK(app.settings_view().state().net_static_ip_enabled == true);
+
+    fs::remove_all(dir);
+}
+
+void test_settings_interface_hotspots() {
+    fs::path dir = make_temp_dir("set_iface");
+    fs::path book = dir / "story.txt";
+    {
+        std::ofstream(book) << "Line one of a test book.\n\nLine two of the test book.\n\nLine three.";
+    }
+    std::string data_dir = (dir / "data").string();
+    {
+        tome::hal::mock::MockDisplay disp(1264, 1680, 300);
+        tome::hal::mock::MockInput input;
+        tome::hal::mock::MockFrontlight light;
+        tome::hal::mock::MockPowerWifi wifi;
+        tome::hal::mock::MockBluetooth bt;
+        tome::ui::AppConfig cfg;
+        cfg.library_dir = dir.string();
+        cfg.data_dir = data_dir;
+        cfg.initial_book = book.string();
+
+        tome::ui::App app(disp, input, light, wifi, bt, cfg);
+        CHECK(app.init());
+        app.set_view(tome::ui::AppView::Settings);
+        app.settings_view().open(tome::ui::SettingsTab::Interface);
+
+        // Configure Top-Left corner Tap -> BookmarkPage (index 5)
+        CHECK(tap_settings_tag(app, input, "corner_card_0", 100));
+        CHECK(app.settings_view().current_route() == tome::ui::SettingsRoute::CornerConfig);
+        CHECK(tap_settings_tag(app, input, "corner_tap_cfg", 200));
+        CHECK(app.settings_view().current_route() == tome::ui::SettingsRoute::CornerActionPicker);
+        CHECK(tap_settings_tag(app, input, "pick_act_5", 300));
+        CHECK(app.gestures().corner_action(tome::hal::CornerSlot::TopLeft) ==
+              tome::hal::CornerAction::BookmarkPage);
+
+        // Return to CornerConfig and assign Top-Left Hold -> ToggleWifi (index 7)
+        CHECK(tap_settings_tag(app, input, "crumb_2", 400));
+        CHECK(tap_settings_tag(app, input, "corner_hold_cfg", 500));
+        // At 1264x1680, index 7 may be on page 0 or page 1 depending on rows per page
+        app.render();
+        if (!app.settings_view().find_hit_tag("pick_act_7")) {
+            CHECK(tap_settings_tag(app, input, "pick_page_next", 550));
+        }
+        CHECK(tap_settings_tag(app, input, "pick_act_7", 600));
+        CHECK(app.gestures().corner_hold_action(tome::hal::CornerSlot::TopLeft) ==
+              tome::hal::CornerAction::ToggleWifi);
+
+        // Verify runtime execution of new corner actions in Reader
+        app.set_view(tome::ui::AppView::Reader);
+        input.push_tap(30, 30, 800, 50);  // Single tap -> BookmarkPage
+        tome::hal::InputEvent ev;
+        while (input.poll_event(ev, 0)) app.handle_event(ev);
+        CHECK(app.last_toast() == "Bookmarked");
+
+        input.push_tap(30, 30, 1000, 600);  // Hold >= 500ms -> ToggleWifi
+        while (input.poll_event(ev, 0)) app.handle_event(ev);
+        CHECK(wifi.wifi_state() == tome::hal::WifiState::Connected);
+
+        // Test Toggle Frontlight & Open TOC runtime helpers
+        int b_before = light.brightness();
+        app.execute_corner_action(tome::hal::CornerAction::ToggleFrontlight);
+        CHECK(light.brightness() == 0);
+        app.execute_corner_action(tome::hal::CornerAction::ToggleFrontlight);
+        CHECK(light.brightness() == b_before);
+
+        app.execute_corner_action(tome::hal::CornerAction::OpenToc);
+        CHECK(app.current_view() == tome::ui::AppView::Toc);
+    }
+
+    // Reopen app and confirm corner tap/hold persisted in SQLite
+    {
+        tome::hal::mock::MockDisplay disp(1264, 1680, 300);
+        tome::hal::mock::MockInput input;
+        tome::hal::mock::MockFrontlight light;
+        tome::hal::mock::MockPowerWifi wifi;
+        tome::hal::mock::MockBluetooth bt;
+        tome::ui::AppConfig cfg;
+        cfg.library_dir = dir.string();
+        cfg.data_dir = data_dir;
+        tome::ui::App app(disp, input, light, wifi, bt, cfg);
+        CHECK(app.init());
+        CHECK(app.gestures().corner_action(tome::hal::CornerSlot::TopLeft) ==
+              tome::hal::CornerAction::BookmarkPage);
+        CHECK(app.gestures().corner_hold_action(tome::hal::CornerSlot::TopLeft) ==
+              tome::hal::CornerAction::ToggleWifi);
+    }
 
     fs::remove_all(dir);
 }
@@ -682,6 +980,10 @@ int main() {
     run_test("sqlite_wifi_usbms_bluetooth", test_sqlite_wifi_usbms_bluetooth);
     run_test("opds_client_offline", test_opds_client_offline);
     run_test("kobo_monza_touch_replay", test_kobo_monza_touch_replay);
+    run_test("settings_overlay_and_navigation", test_settings_overlay_and_navigation);
+    run_test("settings_display_controls", test_settings_display_controls);
+    run_test("settings_connectivity_and_ssh", test_settings_connectivity_and_ssh);
+    run_test("settings_interface_hotspots", test_settings_interface_hotspots);
 
     std::cout << "\nSummary: " << g_passed << " test groups passed, " << g_failed << " assertions failed.\n";
     return g_failed == 0 ? 0 : 1;

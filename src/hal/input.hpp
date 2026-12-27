@@ -52,6 +52,8 @@ public:
 
     // Rescan /dev/input or hotplugged Bluetooth HID devices.
     virtual void rescan_devices() = 0;
+
+    virtual void set_rotation(int degrees) { (void)degrees; }
 };
 
 // Shared portrait touch coordinate transform for Kobo Libra Colour (Elan Touchscreen, rotate=1).

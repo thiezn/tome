@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
+#include <sstream>
 #include <vector>
 
 namespace tome::hal::kobo {
@@ -32,6 +33,42 @@ int run_cmd(const std::vector<std::string>& args) {
     int status = 0;
     if (waitpid(pid, &status, 0) < 0) return -1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+std::string run_cmd_capture(const std::vector<std::string>& args) {
+    if (args.empty()) return {};
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return {};
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return {};
+    }
+    if (pid == 0) {
+        dup2(pipefd[1], STDOUT_FILENO);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (const auto& a : args) {
+            argv.push_back(const_cast<char*>(a.c_str()));
+        }
+        argv.push_back(nullptr);
+        execvp(argv[0], argv.data());
+        _exit(127);
+    }
+    close(pipefd[1]);
+    std::string out;
+    char buf[512];
+    ssize_t n = 0;
+    while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
+        out.append(buf, static_cast<std::size_t>(n));
+    }
+    close(pipefd[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return out;
 }
 
 bool path_exists(const std::string& p) {
@@ -74,6 +111,7 @@ void KoboPowerWifi::disable_wifi_hw() {
     run_cmd({"killall", "-TERM", "wpa_supplicant"});
     run_cmd({"ip", "link", "set", wifi_iface_, "down"});
     run_cmd({"rfkill", "block", "wifi"});
+    connected_ssid_.clear();
     state_ = WifiState::Off;
 }
 
@@ -113,11 +151,69 @@ void KoboPowerWifi::tick(uint64_t now_ms) {
     }
 }
 
+std::string KoboPowerWifi::ip_address() const {
+    if (state_ == WifiState::Off) return "";
+    std::string out = run_cmd_capture({"ip", "-4", "addr", "show", wifi_iface_});
+    std::istringstream iss(out);
+    std::string tok;
+    while (iss >> tok) {
+        if (tok == "inet" && (iss >> tok)) {
+            auto slash = tok.find('/');
+            return (slash != std::string::npos) ? tok.substr(0, slash) : tok;
+        }
+    }
+    return "";
+}
+
 std::vector<WifiNetwork> KoboPowerWifi::scan_networks() {
-    // Minimal stub: real parsing can query wpa_cli scan_results safely.
-    if (state_ == WifiState::Off) return {};
+    std::vector<WifiNetwork> results;
+    if (state_ == WifiState::Off) return results;
     run_cmd({"wpa_cli", "-i", wifi_iface_, "scan"});
-    return {};
+    std::string out = run_cmd_capture({"wpa_cli", "-i", wifi_iface_, "scan_results"});
+    std::istringstream iss(out);
+    std::string line;
+    bool header = true;
+    while (std::getline(iss, line)) {
+        if (header) {
+            header = false;
+            continue;
+        }
+        // Format: bssid \t frequency \t signal level \t flags \t ssid
+        std::vector<std::string> cols;
+        std::size_t start = 0;
+        while (true) {
+            auto tab = line.find('\t', start);
+            if (tab == std::string::npos) {
+                cols.push_back(line.substr(start));
+                break;
+            }
+            cols.push_back(line.substr(start, tab - start));
+            start = tab + 1;
+        }
+        if (cols.size() < 5 || cols[4].empty()) continue;
+        WifiNetwork net;
+        net.ssid = cols[4];
+        try {
+            net.signal_dbm = std::stoi(cols[2]);
+        } catch (...) {
+            net.signal_dbm = -70;
+        }
+        net.secured = (cols[3].find("WPA") != std::string::npos ||
+                       cols[3].find("WEP") != std::string::npos ||
+                       cols[3].find("SAE") != std::string::npos);
+        bool dup = false;
+        for (auto& existing : results) {
+            if (existing.ssid == net.ssid) {
+                if (net.signal_dbm > existing.signal_dbm) existing.signal_dbm = net.signal_dbm;
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) results.push_back(std::move(net));
+    }
+    std::sort(results.begin(), results.end(),
+              [](const WifiNetwork& a, const WifiNetwork& b) { return a.signal_dbm > b.signal_dbm; });
+    return results;
 }
 
 bool KoboPowerWifi::connect(const std::string& ssid, const std::string& psk) {
@@ -144,6 +240,7 @@ bool KoboPowerWifi::connect(const std::string& ssid, const std::string& psk) {
         return false;
     }
     run_cmd({"dhcpcd", "-n", "-t", "10", wifi_iface_});
+    connected_ssid_ = ssid;
     state_ = WifiState::Connected;
     return true;
 }

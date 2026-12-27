@@ -7,6 +7,7 @@
 #include "hal/frontlight.hpp"
 #include "hal/input.hpp"
 #include "hal/power_wifi.hpp"
+#include "hal/ssh_service.hpp"
 
 #include <cstdint>
 #include <deque>
@@ -31,6 +32,9 @@ public:
 
     bool dark_mode() const override { return dark_mode_; }
     void set_dark_mode(bool enabled) override;
+
+    int rotation() const override { return rotation_; }
+    void set_rotation(int degrees) override;
 
     int full_refresh_interval() const override { return full_refresh_interval_; }
     void set_full_refresh_interval(int turns) override {
@@ -58,6 +62,7 @@ private:
     int height_ = kKoboLibraColourHeight;
     int dpi_ = kKoboLibraColourDpi;
     bool dark_mode_ = false;
+    int rotation_ = 0;
     int full_refresh_interval_ = 8;
     uint32_t update_marker_ = 1;
     uint32_t last_submitted_marker_ = 0;
@@ -74,6 +79,10 @@ public:
     bool init();
     bool poll_event(InputEvent& out, int timeout_ms) override;
     void rescan_devices() override;
+    void set_rotation(int degrees) override {
+        int r = ((degrees % 360) + 360) % 360;
+        rotation_ = (r == 90 || r == 180 || r == 270) ? r : 0;
+    }
 
 private:
     struct InputDevice {
@@ -159,6 +168,8 @@ public:
     void tick(uint64_t now_ms) override;
 
     WifiState wifi_state() const override { return state_; }
+    std::string ip_address() const override;
+    std::string connected_ssid() const override { return connected_ssid_; }
     std::vector<WifiNetwork> scan_networks() override;
     bool connect(const std::string& ssid, const std::string& psk) override;
 
@@ -190,6 +201,7 @@ private:
     uint64_t idle_since_ms_ = 0;
     bool idle_timer_running_ = false;
     std::string wifi_iface_;
+    std::string connected_ssid_;
 
     bool usbms_active_ = false;
     std::string usb_device_node_;
@@ -209,6 +221,31 @@ public:
     bool pair_and_connect(const std::string& mac) override;
     bool disconnect(const std::string& mac) override;
     std::vector<BtDevice> known_devices() const override;
+};
+
+class KoboSshService : public SshServiceHAL {
+public:
+    bool is_running() const override;
+    bool start() override;
+    bool stop() override;
+
+    int port() const override { return port_; }
+    void set_port(int port) override { port_ = (port > 0 && port < 65536) ? port : 2222; }
+
+    SshAuthMode auth_mode() const override { return auth_mode_; }
+    void set_auth_mode(SshAuthMode mode) override { auth_mode_ = mode; }
+
+    std::string local_ip() const override;
+    int authorized_keys_count() const override;
+    std::string status_detail() const override;
+
+private:
+    std::string find_dropbear_binary() const;
+    bool ensure_host_key() const;
+
+    int port_ = 2222;
+    SshAuthMode auth_mode_ = SshAuthMode::KeyOnly;
+    int daemon_pid_ = -1;
 };
 
 }  // namespace tome::hal::kobo

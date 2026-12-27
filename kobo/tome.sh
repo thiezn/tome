@@ -63,22 +63,59 @@ df -h /tmp
 cp -f "${TOME_BIN}" "${CHROOT_DIR}/bin/tome" || echo "WARN: failed copying tome binary"
 chmod +x "${CHROOT_DIR}/bin/tome"
 
+# Copy bundled ARMv7 libs and optional SSH (dropbear) binaries into tmpfs chroot
+# (onboard FAT32 may be mounted noexec).
 if [ -d "${TOME_LIB}" ]; then
     cp -rf "${TOME_LIB}/"* "${CHROOT_DIR}/lib/" || echo "WARN: failed copying shared libs"
 fi
+for helper in dropbear dropbearkey scp; do
+    if [ -f "${TOME_DIR}/bin/${helper}" ]; then
+        cp -f "${TOME_DIR}/bin/${helper}" "${CHROOT_DIR}/bin/${helper}" || echo "WARN: failed copying ${helper}"
+        chmod +x "${CHROOT_DIR}/bin/${helper}" || true
+    fi
+done
 
-# Copy minimal TLS CA certs & DNS config if present for OPDS HTTPS.
+# Copy minimal TLS CA certs, DNS config, shell & SSH auth files into chroot.
 [ -f /etc/resolv.conf ] && cp -f /etc/resolv.conf "${CHROOT_DIR}/etc/resolv.conf"
+for f in passwd group shadow; do
+    [ -f "/etc/${f}" ] && cp -f "/etc/${f}" "${CHROOT_DIR}/etc/${f}" 2>/dev/null || true
+done
+if [ -x /bin/busybox ]; then
+    cp -f /bin/busybox "${CHROOT_DIR}/bin/busybox" 2>/dev/null || true
+    chmod +x "${CHROOT_DIR}/bin/busybox" 2>/dev/null || true
+fi
+if [ ! -e "${CHROOT_DIR}/bin/sh" ] && [ -x /bin/sh ]; then
+    cp -f /bin/sh "${CHROOT_DIR}/bin/sh" 2>/dev/null || true
+    chmod +x "${CHROOT_DIR}/bin/sh" 2>/dev/null || true
+fi
+if [ -f "${TOME_DIR}/ssh/authorized_keys" ]; then
+    mkdir -p "${CHROOT_DIR}/root/.ssh"
+    cp -f "${TOME_DIR}/ssh/authorized_keys" "${CHROOT_DIR}/root/.ssh/authorized_keys"
+    chmod 700 "${CHROOT_DIR}/root/.ssh"
+    chmod 600 "${CHROOT_DIR}/root/.ssh/authorized_keys"
+fi
 if [ -d /etc/ssl ]; then
     mkdir -p "${CHROOT_DIR}/etc/ssl"
     cp -rf /etc/ssl/* "${CHROOT_DIR}/etc/ssl/" 2>/dev/null || true
 fi
 
-echo "Starting chroot /bin/tome ..."
-LD_LIBRARY_PATH="/lib:/usr/lib" chroot "${CHROOT_DIR}" \
-    /bin/tome --library-dir /mnt/onboard --data-dir /mnt/onboard/.adds/tome/data
-EXIT_CODE=$?
-echo "Tome exited with code ${EXIT_CODE}"
+while true; do
+    cp -f "${TOME_BIN}" "${CHROOT_DIR}/bin/tome" || echo "WARN: failed copying tome binary"
+    chmod +x "${CHROOT_DIR}/bin/tome"
+
+    echo "Starting chroot /bin/tome ..."
+    LD_LIBRARY_PATH="/lib:/usr/lib" chroot "${CHROOT_DIR}" \
+        /bin/tome --library-dir /mnt/onboard --data-dir /mnt/onboard/.adds/tome/data
+    EXIT_CODE=$?
+    echo "Tome exited with code ${EXIT_CODE}"
+
+    if [ "${EXIT_CODE}" -eq 44 ]; then
+        echo "Hot-restart requested (exit 44) — relaunching Tome"
+        sync
+        continue
+    fi
+    break
+done
 
 sync
 cleanup_mounts
