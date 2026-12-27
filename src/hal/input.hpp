@@ -27,6 +27,9 @@ enum class InputEventType {
     TouchDown,
     TouchMove,
     TouchUp,
+    StylusDown,
+    StylusMove,
+    StylusUp,
     KeyPress,
     KeyRelease,
     BluetoothHidKey,
@@ -41,6 +44,36 @@ struct InputEvent {
     KeyCode key = KeyCode::Unknown;
     uint16_t raw_code = 0;
     uint64_t timestamp_ms = 0;
+    int pressure = 0;
+    bool is_eraser = false;
+};
+
+// Pure palm-rejection state machine for Kobo Stylus 2 + capacitive touchscreen.
+// Suppresses MT_TOOL_FINGER events while BTN_TOOL_PEN / BTN_TOOL_RUBBER is active
+// or during a short post-lift cooldown window, and always suppresses MT_TOOL_PALM (2).
+struct PalmRejectionFilter {
+    bool pen_in_range = false;
+    uint64_t last_pen_ms = 0;
+    uint64_t cooldown_ms = 250;
+
+    void on_pen_event(uint64_t now_ms, bool in_range) {
+        pen_in_range = in_range;
+        last_pen_ms = now_ms;
+    }
+
+    bool should_suppress_finger(uint64_t now_ms, int mt_tool_type = 0) const {
+        if (mt_tool_type == 2) return true;  // MT_TOOL_PALM
+        if (pen_in_range) return true;
+        if (last_pen_ms > 0 && now_ms >= last_pen_ms && (now_ms - last_pen_ms) < cooldown_ms) {
+            return true;
+        }
+        return false;
+    }
+
+    void reset() {
+        pen_in_range = false;
+        last_pen_ms = 0;
+    }
 };
 
 class InputHAL {

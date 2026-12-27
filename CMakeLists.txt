@@ -125,6 +125,7 @@ set(TOME_CORE_SOURCES
     src/doc/pdf_document.cpp
     src/render/font_manager.cpp
     src/render/canvas.cpp
+    src/render/kaleido_color.cpp
     src/layout/hyphenator.cpp
     src/layout/paginator.cpp
     src/library/database.cpp

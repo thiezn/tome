@@ -16,6 +16,7 @@
 #include "ui/components.hpp"
 #include "ui/settings_view.hpp"
 
+#include <csignal>
 #include <memory>
 #include <string>
 #include <vector>
@@ -57,6 +58,8 @@ public:
     void handle_event(const hal::InputEvent& ev);
     void render();
     void tick(uint64_t now_ms);
+    int compute_next_poll_timeout_ms(uint64_t now_ms) const;
+    void set_external_stop_flag(const volatile std::sig_atomic_t* flag) { stop_flag_ = flag; }
     int run();
 
     // Inspection helpers for offline tests and screenshot generation
@@ -197,6 +200,10 @@ private:
     int saved_brightness_ = 40;
     bool sleeping_ = false;
     bool running_ = true;
+    const volatile std::sig_atomic_t* stop_flag_ = nullptr;
+    bool stylus_active_ = false;
+    int stylus_last_x_ = 0;
+    int stylus_last_y_ = 0;
 };
 
 }  // namespace tome::ui

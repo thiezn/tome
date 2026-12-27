@@ -75,14 +75,28 @@ struct mxcfb_update_data {
 constexpr unsigned long kMxcfbSendUpdate = _IOW('F', 0x2E, struct mxcfb_update_data);
 constexpr unsigned long kMxcfbWaitForUpdateComplete = _IOW('F', 0x2F, uint32_t);
 
-constexpr uint32_t kWaveformAuto = 257;
+// MediaTek MT8113 (Kobo Libra Colour / Monza, Clara Colour, Clara BW) hwtcon waveforms.
+constexpr uint32_t kWaveformInit = 0;
 constexpr uint32_t kWaveformDu = 1;
 constexpr uint32_t kWaveformGc16 = 2;
 constexpr uint32_t kWaveformGl16 = 3;
 constexpr uint32_t kWaveformGlr16 = 4;
+constexpr uint32_t kWaveformGld16 = 5;
+constexpr uint32_t kWaveformA2 = 6;
+constexpr uint32_t kWaveformAuto = 257;
 constexpr uint32_t kUpdateModePartial = 0;
 constexpr uint32_t kUpdateModeFull = 1;
 constexpr int kTempUseAmbient = 0x1000;
+
+Rect align_rect_2px(const Rect& r, int max_w, int max_h) {
+    if (r.empty()) return {};
+    int x0 = r.x & ~1;
+    int y0 = r.y & ~1;
+    int x1 = std::min(max_w, (r.x + r.w + 1) & ~1);
+    int y1 = std::min(max_h, (r.y + r.h + 1) & ~1);
+    if (x1 <= x0 || y1 <= y0) return {};
+    return {x0, y0, x1 - x0, y1 - y0};
+}
 
 }  // namespace
 
@@ -158,7 +172,15 @@ bool KoboDisplay::init() {
     }
 
     canvas_.assign(static_cast<std::size_t>(width_) * height_, 0x00FFFFFFu);
+    prev_presented_.assign(static_cast<std::size_t>(width_) * height_, 0x00FFFFFFu);
+    prev_valid_ = false;
     return true;
+}
+
+uint32_t KoboDisplay::next_marker() {
+    uint32_t m = update_marker_++;
+    if (m == 0) m = update_marker_++;
+    return m;
 }
 
 void KoboDisplay::set_dark_mode(bool enabled) {
@@ -176,11 +198,14 @@ void KoboDisplay::set_rotation(int degrees) {
         width_ = new_w;
         height_ = new_h;
         canvas_.assign(static_cast<std::size_t>(width_) * height_, 0x00FFFFFFu);
+        prev_presented_.assign(static_cast<std::size_t>(width_) * height_, 0x00FFFFFFu);
     }
+    prev_valid_ = false;
 }
 
 void KoboDisplay::on_resume() {
     last_submitted_marker_ = 0;
+    prev_valid_ = false;
     ioctl_error_logged_ = false;
     if (is_hwtcon_) {
         // Re-enable MT8113 EPD power rail (fiti) after kernel suspend/resume.
@@ -286,8 +311,35 @@ void KoboDisplay::blit_region_to_fb(const Rect& r) {
     }
 }
 
+void KoboDisplay::write_fb_pixel_raw(int lx, int ly, uint32_t eff_rgb) {
+    if (!fb_map_) return;
+    int dx = lx;
+    int dy = ly;
+    if (rotation_ != 0) {
+        map_logical_to_physical(lx, ly, dx, dy);
+    }
+    if (dx < 0 || dx >= phys_width_ || dy < 0 || dy >= phys_height_) return;
+
+    uint8_t* dst_row =
+        fb_map_ + (static_cast<std::size_t>(yoffset_) + static_cast<std::size_t>(dy)) * line_length_;
+    if (bpp_ == 32) {
+        reinterpret_cast<uint32_t*>(dst_row)[dx] = (eff_rgb & 0x00FFFFFFu) | 0xFF000000u;
+    } else if (bpp_ == 16) {
+        uint16_t red = static_cast<uint16_t>((eff_rgb >> 19) & 0x1Fu);
+        uint16_t grn = static_cast<uint16_t>((eff_rgb >> 10) & 0x3Fu);
+        uint16_t blu = static_cast<uint16_t>((eff_rgb >> 3) & 0x1Fu);
+        reinterpret_cast<uint16_t*>(dst_row)[dx] =
+            static_cast<uint16_t>((red << 11) | (grn << 5) | blu);
+    } else if (bpp_ == 8) {
+        uint8_t red = static_cast<uint8_t>((eff_rgb >> 16) & 0xFFu);
+        uint8_t grn = static_cast<uint8_t>((eff_rgb >> 8) & 0xFFu);
+        uint8_t blu = static_cast<uint8_t>(eff_rgb & 0xFFu);
+        dst_row[dx] = static_cast<uint8_t>((red * 77u + grn * 150u + blu * 29u) >> 8);
+    }
+}
+
 void KoboDisplay::send_epd_update(const Rect& r, RefreshMode mode) {
-    if (fd_ < 0) return;
+    if (fd_ < 0 || r.empty()) return;
 
     if (is_hwtcon_) {
         hwtcon_update_data upd{};
@@ -295,7 +347,7 @@ void KoboDisplay::send_epd_update(const Rect& r, RefreshMode mode) {
         upd.update_region.top = static_cast<uint32_t>(r.y);
         upd.update_region.width = static_cast<uint32_t>(r.w);
         upd.update_region.height = static_cast<uint32_t>(r.h);
-        upd.update_marker = update_marker_++;
+        upd.update_marker = next_marker();
         upd.flags = 0;
         upd.dither_mode = 0;
 
@@ -304,8 +356,16 @@ void KoboDisplay::send_epd_update(const Rect& r, RefreshMode mode) {
                 upd.waveform_mode = kWaveformDu;
                 upd.update_mode = kUpdateModePartial;
                 break;
+            case RefreshMode::FastStylus:
+                upd.waveform_mode = kWaveformA2;
+                upd.update_mode = kUpdateModePartial;
+                break;
             case RefreshMode::StandardText:
                 upd.waveform_mode = kWaveformGlr16;
+                upd.update_mode = kUpdateModePartial;
+                break;
+            case RefreshMode::Color:
+                upd.waveform_mode = kWaveformGld16;
                 upd.update_mode = kUpdateModePartial;
                 break;
             case RefreshMode::FullCleanup:
@@ -316,17 +376,20 @@ void KoboDisplay::send_epd_update(const Rect& r, RefreshMode mode) {
 
         if (ioctl(fd_, kHwtconSendUpdate, &upd) < 0) {
             int first_err = errno;
-            upd.waveform_mode = kWaveformAuto;
+            upd.waveform_mode = (mode == RefreshMode::Color) ? kWaveformGlr16 : kWaveformAuto;
             if (ioctl(fd_, kHwtconSendUpdate, &upd) < 0) {
-                if (!ioctl_error_logged_) {
-                    ioctl_error_logged_ = true;
-                    std::fprintf(stderr,
-                                 "[KoboDisplay] HWTCON_SEND_UPDATE failed (first=%s, auto=%s)\n",
-                                 std::strerror(first_err), std::strerror(errno));
+                upd.waveform_mode = kWaveformAuto;
+                if (ioctl(fd_, kHwtconSendUpdate, &upd) < 0) {
+                    if (!ioctl_error_logged_) {
+                        ioctl_error_logged_ = true;
+                        std::fprintf(stderr,
+                                     "[KoboDisplay] HWTCON_SEND_UPDATE failed (first=%s, auto=%s)\n",
+                                     std::strerror(first_err), std::strerror(errno));
+                    }
+                    return;
                 }
-            } else {
-                last_submitted_marker_ = upd.update_marker;
             }
+            last_submitted_marker_ = upd.update_marker;
         } else {
             last_submitted_marker_ = upd.update_marker;
             if (mode == RefreshMode::FullCleanup) {
@@ -344,7 +407,7 @@ void KoboDisplay::send_epd_update(const Rect& r, RefreshMode mode) {
     upd.update_region.top = static_cast<uint32_t>(r.y);
     upd.update_region.width = static_cast<uint32_t>(r.w);
     upd.update_region.height = static_cast<uint32_t>(r.h);
-    upd.update_marker = update_marker_++;
+    upd.update_marker = next_marker();
     upd.temp = kTempUseAmbient;
 
     switch (mode) {
@@ -352,8 +415,16 @@ void KoboDisplay::send_epd_update(const Rect& r, RefreshMode mode) {
             upd.waveform_mode = kWaveformDu;
             upd.update_mode = kUpdateModePartial;
             break;
+        case RefreshMode::FastStylus:
+            upd.waveform_mode = kWaveformA2;
+            upd.update_mode = kUpdateModePartial;
+            break;
         case RefreshMode::StandardText:
             upd.waveform_mode = kWaveformGl16;
+            upd.update_mode = kUpdateModePartial;
+            break;
+        case RefreshMode::Color:
+            upd.waveform_mode = kWaveformGlr16;
             upd.update_mode = kUpdateModePartial;
             break;
         case RefreshMode::FullCleanup:
@@ -382,9 +453,27 @@ void KoboDisplay::flush(const Rect& region, RefreshMode mode) {
     if (clipped.empty()) return;
 
     RefreshMode effective = mode;
-    if (mode == RefreshMode::StandardText &&
+    if ((mode == RefreshMode::StandardText || mode == RefreshMode::Color) &&
         stats_.turns_since_full + 1 >= static_cast<uint64_t>(full_refresh_interval_)) {
         effective = RefreshMode::FullCleanup;
+    }
+
+    // Slate-style minimal dirty-region diffing for partial updates.
+    if (effective != RefreshMode::FullCleanup && prev_valid_ &&
+        prev_presented_.size() == canvas_.size()) {
+        Rect dirty = compute_dirty_rect(canvas_.data(), prev_presented_.data(),
+                                        width_, height_, clipped, dark_mode_);
+        if (dirty.empty()) {
+            ++stats_.skipped_noop_refreshes;
+            return;
+        }
+        clipped = (effective == RefreshMode::Color)
+                      ? align_rect_2px(dirty, width_, height_)
+                      : dirty;
+        if (clipped.empty()) {
+            ++stats_.skipped_noop_refreshes;
+            return;
+        }
     }
 
     // Wait for HWTCON to finish reading previous framebuffer submission before overwriting.
@@ -394,20 +483,96 @@ void KoboDisplay::flush(const Rect& region, RefreshMode mode) {
     }
 
     blit_region_to_fb(clipped);
+
+    // Update shadow buffer for future dirty-region diffs.
+    if (prev_presented_.size() == canvas_.size()) {
+        const uint32_t inv_mask = dark_mode_ ? 0x00FFFFFFu : 0x00000000u;
+        for (int y = clipped.y; y < clipped.y + clipped.h; ++y) {
+            const std::size_t row = static_cast<std::size_t>(y) * static_cast<std::size_t>(width_);
+            for (int x = clipped.x; x < clipped.x + clipped.w; ++x) {
+                prev_presented_[row + x] = (canvas_[row + x] & 0x00FFFFFFu) ^ inv_mask;
+            }
+        }
+        if (clipped.x == 0 && clipped.y == 0 && clipped.w == width_ && clipped.h == height_) {
+            prev_valid_ = true;
+        }
+    }
+
     send_epd_update(logical_rect_to_physical(clipped), effective);
 
+    stats_.pixels_updated += static_cast<uint64_t>(clipped.w) * static_cast<uint64_t>(clipped.h);
     if (effective == RefreshMode::FullCleanup) {
         ++stats_.full_refreshes;
         stats_.turns_since_full = 0;
-    } else if (effective == RefreshMode::FastMono) {
+    } else if (effective == RefreshMode::FastMono || effective == RefreshMode::FastStylus) {
         ++stats_.fast_refreshes;
         ++stats_.partial_refreshes;
+        if (effective == RefreshMode::FastStylus) ++stats_.stylus_flushes;
+    } else if (effective == RefreshMode::Color) {
+        ++stats_.color_refreshes;
+        ++stats_.partial_refreshes;
+        ++stats_.turns_since_full;
     } else {
         ++stats_.partial_refreshes;
         ++stats_.turns_since_full;
     }
     stats_.last_mode = effective;
     stats_.last_region = clipped;
+}
+
+void KoboDisplay::draw_stylus_segment(int x0, int y0, int x1, int y1,
+                                      int thickness, uint32_t color) {
+    if (width_ <= 0 || height_ <= 0 || thickness <= 0) return;
+    const uint32_t raw_rgb = color & 0x00FFFFFFu;
+    const uint32_t eff_rgb = dark_mode_ ? ((~raw_rgb) & 0x00FFFFFFu) : raw_rgb;
+
+    const int half = thickness / 2;
+    int dx = std::abs(x1 - x0);
+    int sx = (x0 < x1) ? 1 : -1;
+    int dy = -std::abs(y1 - y0);
+    int sy = (y0 < y1) ? 1 : -1;
+    int err = dx + dy;
+
+    int min_x = std::min(x0, x1) - half;
+    int min_y = std::min(y0, y1) - half;
+    int max_x = std::max(x0, x1) + half;
+    int max_y = std::max(y0, y1) + half;
+
+    int cx = x0;
+    int cy = y0;
+    const bool has_shadow = (prev_presented_.size() == canvas_.size());
+
+    while (true) {
+        for (int oy = -half; oy <= half; ++oy) {
+            int ly = cy + oy;
+            if (ly < 0 || ly >= height_) continue;
+            const std::size_t row = static_cast<std::size_t>(ly) * static_cast<std::size_t>(width_);
+            for (int ox = -half; ox <= half; ++ox) {
+                int lx = cx + ox;
+                if (lx < 0 || lx >= width_) continue;
+                canvas_[row + lx] = raw_rgb;
+                if (has_shadow) prev_presented_[row + lx] = eff_rgb;
+                write_fb_pixel_raw(lx, ly, eff_rgb);
+            }
+        }
+        if (cx == x1 && cy == y1) break;
+        int e2 = 2 * err;
+        if (e2 >= dy) { err += dy; cx += sx; }
+        if (e2 <= dx) { err += dx; cy += sy; }
+    }
+
+    Rect logical_bbox = Rect{min_x, min_y, max_x - min_x + 1, max_y - min_y + 1}
+                            .intersected({0, 0, width_, height_});
+    if (logical_bbox.empty()) return;
+
+    send_epd_update(logical_rect_to_physical(logical_bbox), RefreshMode::FastStylus);
+    stats_.pixels_updated +=
+        static_cast<uint64_t>(logical_bbox.w) * static_cast<uint64_t>(logical_bbox.h);
+    ++stats_.stylus_flushes;
+    ++stats_.fast_refreshes;
+    ++stats_.partial_refreshes;
+    stats_.last_mode = RefreshMode::FastStylus;
+    stats_.last_region = logical_bbox;
 }
 
 }  // namespace tome::hal::kobo

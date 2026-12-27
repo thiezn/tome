@@ -278,6 +278,9 @@ UiAction GestureRecognizer::process(const InputEvent& ev) {
             return out;
         }
 
+        case InputEventType::StylusDown:
+        case InputEventType::StylusMove:
+        case InputEventType::StylusUp:
         case InputEventType::None:
             break;
     }

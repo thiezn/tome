@@ -53,6 +53,23 @@ void SdlSimulatorDisplay::present() {
     SDL_RenderClear(renderer_);
     SDL_RenderCopy(renderer_, texture_, nullptr, nullptr);
     SDL_RenderPresent(renderer_);
+
+    if (window_) {
+        const char* mode_name = "GC16";
+        switch (stats_.last_mode) {
+            case RefreshMode::FastMono:     mode_name = "DU"; break;
+            case RefreshMode::FastStylus:   mode_name = "A2"; break;
+            case RefreshMode::StandardText: mode_name = "GL16"; break;
+            case RefreshMode::Color:        mode_name = "GLD16"; break;
+            case RefreshMode::FullCleanup:  mode_name = "GC16"; break;
+        }
+        std::string wt = title_ + " [" + mode_name + " " +
+                         std::to_string(stats_.last_region.w) + "x" +
+                         std::to_string(stats_.last_region.h) + " @" +
+                         std::to_string(stats_.last_region.x) + "," +
+                         std::to_string(stats_.last_region.y) + "]";
+        SDL_SetWindowTitle(window_, wt.c_str());
+    }
 }
 
 int SdlSimulatorDisplay::to_panel_x(int wx) const {
@@ -73,7 +90,14 @@ int SdlSimulatorDisplay::to_panel_y(int wy) const {
 
 bool SdlSimulatorDisplay::poll_event(InputEvent& out, int timeout_ms) {
     SDL_Event ev;
-    int got = (timeout_ms > 0) ? SDL_WaitEventTimeout(&ev, timeout_ms) : SDL_PollEvent(&ev);
+    int got = 0;
+    if (timeout_ms < 0) {
+        got = SDL_WaitEvent(&ev);
+    } else if (timeout_ms > 0) {
+        got = SDL_WaitEventTimeout(&ev, timeout_ms);
+    } else {
+        got = SDL_PollEvent(&ev);
+    }
     if (!got) return false;
 
     out = {};
@@ -91,6 +115,13 @@ bool SdlSimulatorDisplay::poll_event(InputEvent& out, int timeout_ms) {
                 out.y = to_panel_y(ev.button.y);
                 return true;
             }
+            if (ev.button.button == SDL_BUTTON_RIGHT) {
+                out.type = InputEventType::StylusDown;
+                out.x = to_panel_x(ev.button.x);
+                out.y = to_panel_y(ev.button.y);
+                out.pressure = 512;
+                return true;
+            }
             break;
 
         case SDL_MOUSEMOTION:
@@ -100,11 +131,24 @@ bool SdlSimulatorDisplay::poll_event(InputEvent& out, int timeout_ms) {
                 out.y = to_panel_y(ev.motion.y);
                 return true;
             }
+            if (ev.motion.state & SDL_BUTTON_RMASK) {
+                out.type = InputEventType::StylusMove;
+                out.x = to_panel_x(ev.motion.x);
+                out.y = to_panel_y(ev.motion.y);
+                out.pressure = 512;
+                return true;
+            }
             break;
 
         case SDL_MOUSEBUTTONUP:
             if (ev.button.button == SDL_BUTTON_LEFT) {
                 out.type = InputEventType::TouchUp;
+                out.x = to_panel_x(ev.button.x);
+                out.y = to_panel_y(ev.button.y);
+                return true;
+            }
+            if (ev.button.button == SDL_BUTTON_RIGHT) {
+                out.type = InputEventType::StylusUp;
                 out.x = to_panel_x(ev.button.x);
                 out.y = to_panel_y(ev.button.y);
                 return true;

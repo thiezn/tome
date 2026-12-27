@@ -38,7 +38,12 @@ public:
 
     void clear(uint8_t gray) override;
     void flush(const Rect& region, RefreshMode mode) override;
-    void on_resume() override { ++resume_count_; }
+    void draw_stylus_segment(int x0, int y0, int x1, int y1,
+                             int thickness, uint32_t color) override;
+    void on_resume() override {
+        ++resume_count_;
+        presented_valid_ = false;
+    }
     int resume_count() const { return resume_count_; }
 
     RefreshStats refresh_stats() const override { return stats_; }
@@ -60,6 +65,7 @@ protected:
     int resume_count_ = 0;
     std::vector<uint32_t> buffer_;
     std::vector<uint32_t> presented_;
+    bool presented_valid_ = false;
     RefreshStats stats_{};
 };
 

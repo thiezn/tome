@@ -12,8 +12,31 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
+
+#ifndef MT_TOOL_FINGER
+#define MT_TOOL_FINGER 0
+#endif
+#ifndef MT_TOOL_PEN
+#define MT_TOOL_PEN 1
+#endif
+#ifndef MT_TOOL_PALM
+#define MT_TOOL_PALM 2
+#endif
+#ifndef BTN_TOOL_PEN
+#define BTN_TOOL_PEN 0x140
+#endif
+#ifndef BTN_TOOL_RUBBER
+#define BTN_TOOL_RUBBER 0x141
+#endif
+#ifndef BTN_STYLUS
+#define BTN_STYLUS 0x14b
+#endif
+#ifndef BTN_STYLUS2
+#define BTN_STYLUS2 0x14c
+#endif
 
 namespace tome::hal::kobo {
 namespace {
@@ -42,9 +65,28 @@ KoboInput::~KoboInput() {
     if (epoll_fd_ >= 0) close(epoll_fd_);
 }
 
+void KoboInput::close_device_at(std::size_t idx) {
+    if (idx >= devices_.size()) return;
+    auto& d = devices_[idx];
+    if (d.fd >= 0) {
+        if (d.grabbed) {
+            (void)ioctl(d.fd, EVIOCGRAB, 0);
+            d.grabbed = false;
+        }
+        if (epoll_fd_ >= 0) epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, d.fd, nullptr);
+        close(d.fd);
+        d.fd = -1;
+    }
+    devices_.erase(devices_.begin() + static_cast<std::ptrdiff_t>(idx));
+}
+
 void KoboInput::close_all() {
     for (auto& d : devices_) {
         if (d.fd >= 0) {
+            if (d.grabbed) {
+                (void)ioctl(d.fd, EVIOCGRAB, 0);
+                d.grabbed = false;
+            }
             if (epoll_fd_ >= 0) epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, d.fd, nullptr);
             close(d.fd);
         }
@@ -102,12 +144,21 @@ void KoboInput::open_device(const std::string& path) {
     if (has_ev_key) {
         (void)ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(key_bits)), key_bits);
         dev.uses_btn_touch = test_bit(key_bits, BTN_TOUCH);
+        dev.is_stylus = test_bit(key_bits, BTN_TOOL_PEN) ||
+                        test_bit(key_bits, BTN_TOOL_RUBBER) ||
+                        test_bit(key_bits, BTN_STYLUS);
     }
     if (!is_non_touch_sensor && test_bit(ev_bits, EV_ABS) &&
         ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abs_bits)), abs_bits) >= 0) {
         bool has_mt_x = test_bit(abs_bits, ABS_MT_POSITION_X);
         bool has_abs_x = test_bit(abs_bits, ABS_X);
-        if (has_mt_x || (has_abs_x && dev.uses_btn_touch)) {
+        if (test_bit(abs_bits, ABS_PRESSURE)) {
+            input_absinfo ap{};
+            if (ioctl(fd, EVIOCGABS(ABS_PRESSURE), &ap) >= 0 && ap.maximum > 0) {
+                dev.max_pressure = ap.maximum;
+            }
+        }
+        if (has_mt_x || (has_abs_x && (dev.uses_btn_touch || dev.is_stylus))) {
             dev.is_touch = true;
             dev.uses_tracking_id = test_bit(abs_bits, ABS_MT_TRACKING_ID);
             input_absinfo ax{}, ay{};
@@ -124,25 +175,35 @@ void KoboInput::open_device(const std::string& path) {
         }
     }
 
-    // Skip pure accelerometers / sensors with no touch and no keys.
-    if (is_non_touch_sensor || (!dev.is_touch && !dev.is_bt_hid && !has_ev_key)) {
+    // Skip pure accelerometers / sensors with no touch, stylus, and no keys.
+    if (is_non_touch_sensor || (!dev.is_touch && !dev.is_stylus && !dev.is_bt_hid && !has_ev_key)) {
         std::fprintf(stderr, "[KoboInput] skipping %s name='%s'\n",
                      dev.path.c_str(), dev.name.c_str());
         close(fd);
         return;
     }
 
+    // Acquire exclusive grab so Nickel or background daemons cannot intercept events.
+    if (ioctl(fd, EVIOCGRAB, 1) == 0) {
+        dev.grabbed = true;
+    } else {
+        std::fprintf(stderr, "[KoboInput] WARN EVIOCGRAB(%s) failed: %s\n",
+                     dev.path.c_str(), std::strerror(errno));
+    }
+
     epoll_event ev{};
     ev.events = EPOLLIN;
     ev.data.fd = fd;
     if (epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &ev) < 0) {
+        if (dev.grabbed) (void)ioctl(fd, EVIOCGRAB, 0);
         close(fd);
         return;
     }
 
     std::fprintf(stderr,
-                 "[KoboInput] opened %s name='%s' touch=%d bt=%d x=[%d..%d] y=[%d..%d] tid=%d btn_touch=%d fb_rotate=%d\n",
-                 dev.path.c_str(), dev.name.c_str(), dev.is_touch ? 1 : 0, dev.is_bt_hid ? 1 : 0,
+                 "[KoboInput] opened %s name='%s' grab=%d touch=%d stylus=%d bt=%d x=[%d..%d] y=[%d..%d] tid=%d btn_touch=%d fb_rotate=%d\n",
+                 dev.path.c_str(), dev.name.c_str(), dev.grabbed ? 1 : 0,
+                 dev.is_touch ? 1 : 0, dev.is_stylus ? 1 : 0, dev.is_bt_hid ? 1 : 0,
                  dev.min_x, dev.max_x, dev.min_y, dev.max_y,
                  dev.uses_tracking_id ? 1 : 0, dev.uses_btn_touch ? 1 : 0, fb_rotate_);
 
@@ -174,12 +235,13 @@ KeyCode KoboInput::map_physical_key(uint16_t code) const {
 void KoboInput::drain_events() {
     pending_events_.clear();
     input_event ie{};
+    palm_filter_.reset();
     for (auto& d : devices_) {
         if (d.fd >= 0) {
             while (read(d.fd, &ie, sizeof(ie)) == static_cast<ssize_t>(sizeof(ie))) {
             }
         }
-        if (d.is_touch) {
+        if (d.is_touch || d.is_stylus) {
             d.touch_down = false;
             d.pending_down = false;
             d.pending_up = false;
@@ -187,6 +249,9 @@ void KoboInput::drain_events() {
             d.saw_contact_in_frame = false;
             d.saw_mt_sync = false;
             d.saw_position_in_frame = false;
+            d.pen_in_range = false;
+            d.pen_is_eraser = false;
+            d.mt_tool_type = MT_TOOL_FINGER;
             d.current_slot = 0;
         }
     }
@@ -217,19 +282,40 @@ bool KoboInput::poll_event(InputEvent& out, int timeout_ms) {
                                [fd](const InputDevice& d) { return d.fd == fd; });
         if (it == devices_.end()) continue;
 
+        if (events[i].events & (EPOLLHUP | EPOLLERR)) {
+            std::size_t idx = static_cast<std::size_t>(std::distance(devices_.begin(), it));
+            std::fprintf(stderr, "[KoboInput] device disconnected: %s\n", it->path.c_str());
+            close_device_at(idx);
+            continue;
+        }
+
         input_event ie{};
-        while (read(fd, &ie, sizeof(ie)) == static_cast<ssize_t>(sizeof(ie))) {
+        bool disconnect = false;
+        while (true) {
+            ssize_t r = read(fd, &ie, sizeof(ie));
+            if (r < 0) {
+                if (errno == ENODEV) disconnect = true;
+                break;
+            }
+            if (r != static_cast<ssize_t>(sizeof(ie))) break;
             uint64_t ts_ms = static_cast<uint64_t>(ie.time.tv_sec) * 1000ULL +
                              static_cast<uint64_t>(ie.time.tv_usec) / 1000ULL;
 
-            if (ie.type == EV_ABS && it->is_touch) {
+            if (ie.type == EV_ABS && (it->is_touch || it->is_stylus)) {
                 if (ie.code == ABS_MT_SLOT) {
                     it->current_slot = ie.value;
                     continue;
                 }
                 if (it->current_slot != 0) continue;
 
-                if (ie.code == ABS_MT_POSITION_X || ie.code == ABS_X) {
+                if (ie.code == ABS_MT_TOOL_TYPE) {
+                    it->mt_tool_type = ie.value;
+                    if (ie.value == MT_TOOL_PEN) {
+                        it->is_stylus = true;
+                        it->pen_in_range = true;
+                        palm_filter_.on_pen_event(ts_ms, true);
+                    }
+                } else if (ie.code == ABS_MT_POSITION_X || ie.code == ABS_X) {
                     it->cur_x = ie.value;
                     it->saw_position_in_frame = true;
                     it->pending_move = true;
@@ -237,6 +323,20 @@ bool KoboInput::poll_event(InputEvent& out, int timeout_ms) {
                     it->cur_y = ie.value;
                     it->saw_position_in_frame = true;
                     it->pending_move = true;
+                } else if (ie.code == ABS_PRESSURE) {
+                    it->cur_pressure = (it->max_pressure > 0)
+                                           ? std::clamp((ie.value * 1024) / it->max_pressure, 0, 1024)
+                                           : ie.value;
+                    if (it->is_stylus && it->pen_in_range) {
+                        palm_filter_.on_pen_event(ts_ms, true);
+                        if (ie.value > 0 && !it->touch_down) {
+                            it->touch_down = true;
+                            it->pending_down = true;
+                        } else if (ie.value == 0 && it->touch_down && !it->uses_btn_touch) {
+                            it->touch_down = false;
+                            it->pending_up = true;
+                        }
+                    }
                 } else if (ie.code == ABS_MT_TRACKING_ID) {
                     it->uses_tracking_id = true;
                     if (ie.value >= 0) {
@@ -250,6 +350,7 @@ bool KoboInput::poll_event(InputEvent& out, int timeout_ms) {
                             it->touch_down = false;
                             it->pending_up = true;
                         }
+                        it->mt_tool_type = MT_TOOL_FINGER;
                     }
                 } else if (ie.code == ABS_MT_PRESSURE || ie.code == ABS_MT_TOUCH_MAJOR ||
                            ie.code == ABS_MT_WIDTH_MAJOR) {
@@ -265,7 +366,26 @@ bool KoboInput::poll_event(InputEvent& out, int timeout_ms) {
                     }
                 }
             } else if (ie.type == EV_KEY) {
-                if (ie.code == BTN_TOUCH && it->is_touch) {
+                if ((ie.code == BTN_TOOL_PEN || ie.code == BTN_TOOL_RUBBER) &&
+                    (it->is_stylus || it->is_touch)) {
+                    it->is_stylus = true;
+                    bool active = (ie.value != 0);
+                    it->pen_in_range = active;
+                    if (ie.code == BTN_TOOL_RUBBER && active) {
+                        it->pen_is_eraser = true;
+                    } else if (ie.code == BTN_TOOL_PEN && active) {
+                        it->pen_is_eraser = false;
+                    }
+                    palm_filter_.on_pen_event(ts_ms, active);
+                    if (!active && it->touch_down) {
+                        it->touch_down = false;
+                        it->pending_up = true;
+                    }
+                } else if (ie.code == BTN_STYLUS || ie.code == BTN_STYLUS2) {
+                    it->is_stylus = true;
+                    it->pen_is_eraser = (ie.value != 0);
+                    palm_filter_.on_pen_event(ts_ms, it->pen_in_range || (ie.value != 0));
+                } else if (ie.code == BTN_TOUCH && (it->is_touch || it->is_stylus)) {
                     it->uses_btn_touch = true;
                     if (ie.value == 1) {
                         it->saw_contact_in_frame = true;
@@ -300,7 +420,7 @@ bool KoboInput::poll_event(InputEvent& out, int timeout_ms) {
                 }
             } else if (ie.type == EV_SYN && ie.code == SYN_MT_REPORT && it->is_touch) {
                 it->saw_mt_sync = true;
-            } else if (ie.type == EV_SYN && ie.code == SYN_REPORT && it->is_touch) {
+            } else if (ie.type == EV_SYN && ie.code == SYN_REPORT && (it->is_touch || it->is_stylus)) {
                 // Protocol A fallback when neither ABS_MT_TRACKING_ID nor BTN_TOUCH is used.
                 if (!it->uses_tracking_id && !it->uses_btn_touch) {
                     if (it->saw_position_in_frame && !it->touch_down) {
@@ -320,33 +440,70 @@ bool KoboInput::poll_event(InputEvent& out, int timeout_ms) {
                 int ty = 0;
                 transform_touch(it->cur_x, it->cur_y, *it, tx, ty);
 
+                const bool is_pen_event =
+                    (it->is_stylus && (it->pen_in_range || it->mt_tool_type == MT_TOOL_PEN));
+
+                // Palm rejection: suppress MT_TOOL_FINGER and MT_TOOL_PALM while pen is active/cooling down.
+                if (!is_pen_event &&
+                    palm_filter_.should_suppress_finger(ts_ms, it->mt_tool_type)) {
+                    it->pending_down = false;
+                    it->pending_move = false;
+                    it->pending_up = false;
+                    continue;
+                }
+
                 if (it->pending_down) {
                     it->pending_down = false;
                     it->pending_move = false;
-                    if (it->debug_events_logged < 20) {
-                        ++it->debug_events_logged;
-                        std::fprintf(stderr, "[KoboInput] TouchDown raw=(%d,%d) -> (%d,%d)\n",
-                                     it->cur_x, it->cur_y, tx, ty);
+                    if (is_pen_event) {
+                        palm_filter_.on_pen_event(ts_ms, true);
+                        pending_events_.push_back({InputEventType::StylusDown, tx, ty, 0,
+                                                   KeyCode::Unknown, 0, ts_ms,
+                                                   it->cur_pressure, it->pen_is_eraser});
+                    } else {
+                        if (it->debug_events_logged < 20) {
+                            ++it->debug_events_logged;
+                            std::fprintf(stderr, "[KoboInput] TouchDown raw=(%d,%d) -> (%d,%d)\n",
+                                         it->cur_x, it->cur_y, tx, ty);
+                        }
+                        pending_events_.push_back(
+                            {InputEventType::TouchDown, tx, ty, 0, KeyCode::Unknown, 0, ts_ms});
                     }
-                    pending_events_.push_back(
-                        {InputEventType::TouchDown, tx, ty, 0, KeyCode::Unknown, 0, ts_ms});
                 } else if (it->pending_move && it->touch_down) {
                     it->pending_move = false;
-                    pending_events_.push_back(
-                        {InputEventType::TouchMove, tx, ty, 0, KeyCode::Unknown, 0, ts_ms});
+                    if (is_pen_event) {
+                        palm_filter_.on_pen_event(ts_ms, true);
+                        pending_events_.push_back({InputEventType::StylusMove, tx, ty, 0,
+                                                   KeyCode::Unknown, 0, ts_ms,
+                                                   it->cur_pressure, it->pen_is_eraser});
+                    } else {
+                        pending_events_.push_back(
+                            {InputEventType::TouchMove, tx, ty, 0, KeyCode::Unknown, 0, ts_ms});
+                    }
                 }
                 if (it->pending_up) {
                     it->pending_up = false;
                     it->pending_move = false;
-                    if (it->debug_events_logged < 20) {
-                        ++it->debug_events_logged;
-                        std::fprintf(stderr, "[KoboInput] TouchUp raw=(%d,%d) -> (%d,%d)\n",
-                                     it->cur_x, it->cur_y, tx, ty);
+                    if (is_pen_event) {
+                        palm_filter_.on_pen_event(ts_ms, it->pen_in_range);
+                        pending_events_.push_back({InputEventType::StylusUp, tx, ty, 0,
+                                                   KeyCode::Unknown, 0, ts_ms,
+                                                   0, it->pen_is_eraser});
+                    } else {
+                        if (it->debug_events_logged < 20) {
+                            ++it->debug_events_logged;
+                            std::fprintf(stderr, "[KoboInput] TouchUp raw=(%d,%d) -> (%d,%d)\n",
+                                         it->cur_x, it->cur_y, tx, ty);
+                        }
+                        pending_events_.push_back(
+                            {InputEventType::TouchUp, tx, ty, 0, KeyCode::Unknown, 0, ts_ms});
                     }
-                    pending_events_.push_back(
-                        {InputEventType::TouchUp, tx, ty, 0, KeyCode::Unknown, 0, ts_ms});
                 }
             }
+        }
+        if (disconnect) {
+            std::size_t idx = static_cast<std::size_t>(std::distance(devices_.begin(), it));
+            close_device_at(idx);
         }
     }
 

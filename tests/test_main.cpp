@@ -10,10 +10,12 @@
 #include "net/opds_client.hpp"
 #include "render/canvas.hpp"
 #include "render/font_manager.hpp"
+#include "render/kaleido_color.hpp"
 #include "ui/app.hpp"
 
 #include <zlib.h>
 
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -1606,6 +1608,183 @@ void test_corner_taps_disabled_in_settings_and_busy_input_queue() {
     fs::remove_all(dir);
 }
 
+void test_kaleido_blue_noise_and_cielab() {
+    // 1. Blue-noise 64x64 mask histogram must be strictly uniform (16 entries per bin 0..255).
+    const uint8_t* mask = tome::render::blue_noise_mask_64x64();
+    std::array<int, 256> hist{};
+    for (int i = 0; i < 4096; ++i) {
+        ++hist[mask[i]];
+    }
+    for (int b = 0; b < 256; ++b) {
+        CHECK(hist[static_cast<std::size_t>(b)] == 16);
+    }
+
+    // 2. Neutral grays stay strictly neutral (R==G==B, zero CFA color bleed).
+    for (int g = 0; g <= 255; g += 15) {
+        uint32_t out = tome::render::map_kaleido_pixel(
+            static_cast<uint8_t>(g), static_cast<uint8_t>(g), static_cast<uint8_t>(g), g % 64, g / 4);
+        uint8_t r = static_cast<uint8_t>((out >> 16) & 0xFFu);
+        uint8_t gc = static_cast<uint8_t>((out >> 8) & 0xFFu);
+        uint8_t b = static_cast<uint8_t>(out & 0xFFu);
+        CHECK(r == gc && gc == b);
+    }
+    CHECK(tome::render::map_kaleido_pixel(8, 8, 8, 0, 0) == 0x00000000u);
+    CHECK(tome::render::map_kaleido_pixel(250, 250, 250, 0, 0) == 0x00FFFFFFu);
+
+    // 3. Chromatic pixels quantize strictly to Kaleido 3 4,096-color (RGB444, multiples of 17)
+    //    and receive CIELAB vibrance/CFA lightness lift.
+    tome::render::KaleidoConfig cfg;
+    for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            uint32_t out = tome::render::map_kaleido_pixel(160, 70, 50, x, y, cfg);
+            uint8_t r = static_cast<uint8_t>((out >> 16) & 0xFFu);
+            uint8_t g = static_cast<uint8_t>((out >> 8) & 0xFFu);
+            uint8_t b = static_cast<uint8_t>(out & 0xFFu);
+            CHECK((r % 17) == 0);
+            CHECK((g % 17) == 0);
+            CHECK((b % 17) == 0);
+        }
+    }
+    tome::render::KaleidoConfig no_dither = cfg;
+    no_dither.enable_blue_noise = false;
+    uint32_t lifted = tome::render::map_kaleido_pixel(120, 60, 60, 0, 0, no_dither);
+    CHECK(((lifted >> 16) & 0xFFu) >= 120u);
+
+    // 4. Glyph contrast sharpening preserves endpoints and boosts mid-high stems.
+    CHECK(tome::render::sharpen_eink_glyph_alpha(0) == 0);
+    CHECK(tome::render::sharpen_eink_glyph_alpha(255) == 255);
+    CHECK(tome::render::sharpen_eink_glyph_alpha(128) > 128);
+
+    // 5. Fast color detector distinguishes grayscale pages from color pages.
+    std::vector<uint32_t> gray_buf(256, 0x00404040u);
+    CHECK(!tome::render::buffer_has_color(gray_buf.data(), gray_buf.size()));
+    std::vector<uint32_t> color_buf(256, 0x00FFFFFFu);
+    for (int i = 0; i < 16; ++i) color_buf[static_cast<std::size_t>(i)] = 0x00FF2020u;
+    CHECK(tome::render::buffer_has_color(color_buf.data(), color_buf.size()));
+}
+
+void test_slate_dirty_region_diffing() {
+    tome::hal::mock::MockDisplay disp(200, 120, 300);
+    disp.clear(0xFF);
+    disp.flush_full(tome::hal::RefreshMode::FullCleanup);
+    const auto s0 = disp.refresh_stats();
+    CHECK(s0.full_refreshes == 1);
+    CHECK(s0.last_region.w == 200 && s0.last_region.h == 120);
+
+    // Identical StandardText flush must be skipped as a no-op.
+    disp.flush_full(tome::hal::RefreshMode::StandardText);
+    const auto s1 = disp.refresh_stats();
+    CHECK(s1.skipped_noop_refreshes == 1);
+    CHECK(s1.partial_refreshes == s0.partial_refreshes);
+
+    // Modifying a 40x20 rect inside a full-screen StandardText flush shrinks to 40x20 (800 px).
+    tome::render::Canvas c(disp.framebuffer(), disp.width(), disp.height());
+    c.fill_rect({30, 25, 40, 20}, 0x00101010u);
+    disp.flush_full(tome::hal::RefreshMode::StandardText);
+    const auto s2 = disp.refresh_stats();
+    CHECK(s2.partial_refreshes == s0.partial_refreshes + 1);
+    CHECK(s2.last_region.x == 30 && s2.last_region.y == 25);
+    CHECK(s2.last_region.w == 40 && s2.last_region.h == 20);
+    CHECK(s2.pixels_updated == s0.pixels_updated + 800u);
+
+    // FullCleanup always flushes the full requested region even with no pixel delta.
+    disp.flush_full(tome::hal::RefreshMode::FullCleanup);
+    const auto s3 = disp.refresh_stats();
+    CHECK(s3.full_refreshes == 2);
+    CHECK(s3.last_region.w == 200 && s3.last_region.h == 120);
+}
+
+void test_palm_rejection_and_stylus_fast_path() {
+    tome::hal::PalmRejectionFilter filter;
+    CHECK(!filter.should_suppress_finger(100, 0));   // normal finger allowed
+    CHECK(filter.should_suppress_finger(100, 2));    // MT_TOOL_PALM always suppressed
+
+    filter.on_pen_event(500, true);
+    CHECK(filter.should_suppress_finger(510, 0));    // finger suppressed while pen active
+    filter.on_pen_event(600, false);
+    CHECK(filter.should_suppress_finger(700, 0));    // still in 250ms cooldown
+    CHECK(!filter.should_suppress_finger(900, 0));   // allowed after cooldown
+
+    fs::path dir = make_temp_dir("stylus_fast");
+    fs::path book = dir / "note.txt";
+    { std::ofstream(book) << "Stylus test page with plenty of blank paper margin."; }
+
+    tome::hal::mock::MockDisplay disp(1264, 1680, 300);
+    tome::hal::mock::MockInput input;
+    tome::hal::mock::MockFrontlight light;
+    tome::hal::mock::MockPowerWifi wifi;
+    tome::hal::mock::MockBluetooth bt;
+    tome::ui::AppConfig cfg;
+    cfg.library_dir = dir.string();
+    cfg.data_dir = (dir / "data").string();
+    cfg.initial_book = book.string();
+
+    tome::ui::App app(disp, input, light, wifi, bt, cfg);
+    CHECK(app.init());
+    app.render();
+
+    const uint64_t full_before = disp.refresh_stats().full_refreshes;
+    const uint64_t stylus_before = disp.refresh_stats().stylus_flushes;
+
+    app.handle_event({tome::hal::InputEventType::StylusDown, 200, 300, 0,
+                      tome::hal::KeyCode::Unknown, 0, 1000, 512, false});
+    app.handle_event({tome::hal::InputEventType::StylusMove, 260, 340, 0,
+                      tome::hal::KeyCode::Unknown, 0, 1016, 768, false});
+    app.handle_event({tome::hal::InputEventType::StylusUp, 300, 360, 0,
+                      tome::hal::KeyCode::Unknown, 0, 1032, 0, false});
+
+    const auto st = disp.refresh_stats();
+    CHECK(st.full_refreshes == full_before);  // zero full redraws
+    CHECK(st.stylus_flushes == stylus_before + 3u);
+    CHECK(st.last_mode == tome::hal::RefreshMode::FastStylus);
+    // Midpoint pixel along the stroke must be inked directly into presented framebuffer.
+    CHECK(disp.presented_pixel(230, 320) == 0x00141414u);
+
+    fs::remove_all(dir);
+}
+
+void test_zero_polling_timeout_and_pdf_prerender() {
+    fs::path dir = make_temp_dir("zero_poll");
+    fs::path book = dir / "idle.txt";
+    { std::ofstream(book) << "Idle epoll deep-sleep verification."; }
+
+    tome::hal::mock::MockDisplay disp(1264, 1680, 300);
+    tome::hal::mock::MockInput input;
+    tome::hal::mock::MockFrontlight light;
+    tome::hal::mock::MockPowerWifi wifi;
+    tome::hal::mock::MockBluetooth bt;
+    tome::ui::AppConfig cfg;
+    cfg.library_dir = dir.string();
+    cfg.data_dir = (dir / "data").string();
+    cfg.initial_book = book.string();
+
+    tome::ui::App app(disp, input, light, wifi, bt, cfg);
+    CHECK(app.init());
+    app.tick(1000);
+
+    // Completely idle with Wi-Fi off -> infinite timeout (-1) for CPU deep sleep.
+    CHECK(app.compute_next_poll_timeout_ms(1000) == -1);
+
+    // Active toast -> finite positive timeout bounded to toast expiry.
+    app.toggle_dark_mode();
+    int toast_timeout = app.compute_next_poll_timeout_ms(1000);
+    CHECK(toast_timeout > 0 && toast_timeout <= 2500);
+
+    // Expire toast -> back to -1.
+    app.tick(5000);
+    CHECK(app.compute_next_poll_timeout_ms(5000) == -1);
+
+    // Holding power button -> finite timer wakeup.
+    app.handle_event({tome::hal::InputEventType::KeyPress, 0, 0, 0,
+                      tome::hal::KeyCode::Power, 116, 6000});
+    int pwr_timeout = app.compute_next_poll_timeout_ms(6200);
+    CHECK(pwr_timeout > 0 && pwr_timeout <= 2000);
+    app.handle_event({tome::hal::InputEventType::KeyRelease, 0, 0, 0,
+                      tome::hal::KeyCode::Power, 116, 6250});
+
+    fs::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -1627,6 +1806,10 @@ int main() {
     run_test("every_screen_refresh_and_layout", test_every_screen_refresh_and_layout);
     run_test("corner_taps_disabled_in_settings_and_busy_input_queue",
              test_corner_taps_disabled_in_settings_and_busy_input_queue);
+    run_test("kaleido_blue_noise_and_cielab", test_kaleido_blue_noise_and_cielab);
+    run_test("slate_dirty_region_diffing", test_slate_dirty_region_diffing);
+    run_test("palm_rejection_and_stylus_fast_path", test_palm_rejection_and_stylus_fast_path);
+    run_test("zero_polling_timeout_and_pdf_prerender", test_zero_polling_timeout_and_pdf_prerender);
 
     std::cout << "\nSummary: " << g_passed << " test groups passed, " << g_failed << " assertions failed.\n";
     return g_failed == 0 ? 0 : 1;

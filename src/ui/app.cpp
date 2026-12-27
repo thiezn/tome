@@ -1,6 +1,7 @@
 #include "ui/app.hpp"
 
 #include "render/canvas.hpp"
+#include "render/kaleido_color.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -939,6 +940,38 @@ void App::handle_event(const hal::InputEvent& ev) {
         return;
     }
 
+    // Stylus 2 low-latency direct-to-framebuffer fast-path in Reader view (uses WAVE_A2).
+    const bool is_stylus_ev = (ev.type == hal::InputEventType::StylusDown ||
+                               ev.type == hal::InputEventType::StylusMove ||
+                               ev.type == hal::InputEventType::StylusUp);
+    if (is_stylus_ev) {
+        if (sleeping_ || busy_ || view_ != AppView::Reader) {
+            stylus_active_ = false;
+            return;
+        }
+        const int thickness =
+            ev.is_eraser ? 14 : std::clamp(2 + (ev.pressure * 4) / 1024, 2, 6);
+        const uint32_t color = ev.is_eraser ? 0x00FFFFFFu : 0x00141414u;
+        if (ev.type == hal::InputEventType::StylusDown) {
+            stylus_active_ = true;
+            stylus_last_x_ = ev.x;
+            stylus_last_y_ = ev.y;
+            display_.draw_stylus_segment(ev.x, ev.y, ev.x, ev.y, thickness, color);
+        } else if (ev.type == hal::InputEventType::StylusMove && stylus_active_) {
+            display_.draw_stylus_segment(stylus_last_x_, stylus_last_y_, ev.x, ev.y,
+                                         thickness, color);
+            stylus_last_x_ = ev.x;
+            stylus_last_y_ = ev.y;
+        } else if (ev.type == hal::InputEventType::StylusUp) {
+            if (stylus_active_) {
+                display_.draw_stylus_segment(stylus_last_x_, stylus_last_y_, ev.x, ev.y,
+                                             thickness, color);
+            }
+            stylus_active_ = false;
+        }
+        return;
+    }
+
     // Debounce immediate power-button echo right after waking from hardware suspend.
     if (ev.key == hal::KeyCode::Power && monotonic_ms() < ignore_power_until_ms_) {
         return;
@@ -1198,9 +1231,9 @@ void App::render_page_into_buffer(std::size_t ch_idx, std::size_t pg_idx,
 }
 
 void App::prerender_neighbors() {
-    if (!doc_ || doc_->is_fixed_layout()) return;
+    if (!doc_) return;
     const std::string lhash = layout_cfg_.hash_string();
-    const std::size_t total = chapter_layout_.pages.size();
+    const std::size_t total = chapter_page_count();
 
     if (page_idx_ + 1 < total) {
         layout::PageRenderCache::Key next_key{chapter_idx_, page_idx_ + 1, lhash};
@@ -1368,9 +1401,12 @@ void App::render_reader(bool flush_display) {
     render::Canvas c(fb, display_.width(), display_.height());
     draw_reader_status_bar(c);
     draw_toast(c);
-    hal::RefreshMode mode = (last_rendered_view_ != AppView::Reader)
-                                ? hal::RefreshMode::FullCleanup
-                                : hal::RefreshMode::StandardText;
+    hal::RefreshMode mode = hal::RefreshMode::StandardText;
+    if (last_rendered_view_ != AppView::Reader) {
+        mode = hal::RefreshMode::FullCleanup;
+    } else if (doc_ && doc_->is_fixed_layout() && render::buffer_has_color(fb, n)) {
+        mode = hal::RefreshMode::Color;
+    }
     display_.flush_full(mode);
     last_rendered_view_ = AppView::Reader;
     prerender_neighbors();
@@ -1633,6 +1669,31 @@ void App::render() {
     }
 }
 
+int App::compute_next_poll_timeout_ms(uint64_t now_ms) const {
+    int timeout = -1;  // Infinite sleep by default so CPU can enter deep sleep.
+    auto clamp_min = [&](int candidate) {
+        if (candidate < 0) candidate = 0;
+        if (timeout < 0 || candidate < timeout) timeout = candidate;
+    };
+
+    if (gestures_.has_active_timer()) {
+        uint64_t deadline = gestures_.next_timer_deadline_ms();
+        int rem = (deadline > now_ms) ? static_cast<int>(std::min<uint64_t>(deadline - now_ms, 60000ULL)) : 0;
+        clamp_min(std::max(10, rem));
+    }
+    if (!toast_text_.empty() && toast_until_ms_ > 0) {
+        int rem = (toast_until_ms_ > now_ms)
+                      ? static_cast<int>(std::min<uint64_t>(toast_until_ms_ - now_ms, 60000ULL))
+                      : 0;
+        clamp_min(rem);
+    }
+    if (power_wifi_.wifi_state() != hal::WifiState::Off && power_wifi_.wifi_refcount() == 0) {
+        // Wake periodically only while an unheld Wi-Fi idle countdown is active.
+        clamp_min(std::max(100, std::min(power_wifi_.idle_timeout_sec() * 1000, 10000)));
+    }
+    return timeout;
+}
+
 void App::tick(uint64_t now_ms) {
     last_now_ms_ = now_ms;
     hal::UiAction t = gestures_.check_timers(now_ms);
@@ -1640,15 +1701,23 @@ void App::tick(uint64_t now_ms) {
         trigger_power_off();
         return;
     }
+    if (!toast_text_.empty() && toast_until_ms_ > 0 && now_ms >= toast_until_ms_) {
+        toast_text_.clear();
+        if (!sleeping_ && view_ == AppView::Reader) {
+            render_reader();
+        }
+    }
     power_wifi_.tick(now_ms);
 }
 
 int App::run() {
     render();
     hal::InputEvent ev;
-    while (running_ && !power_wifi_.should_exit_to_nickel() &&
+    while (running_ && !(stop_flag_ && *stop_flag_) &&
+           !power_wifi_.should_exit_to_nickel() &&
            !power_wifi_.should_reboot() && !power_wifi_.should_power_off()) {
-        if (input_.poll_event(ev, 200)) {
+        int timeout_ms = compute_next_poll_timeout_ms(monotonic_ms());
+        if (input_.poll_event(ev, timeout_ms)) {
             handle_event(ev);
         }
         tick(monotonic_ms());

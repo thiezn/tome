@@ -475,6 +475,7 @@ int main(int argc, char** argv) {
         tome::hal::mock::MockPowerWifi wifi;
         tome::hal::mock::MockBluetooth bt;
         tome::ui::App app(sim, sim, light, wifi, bt, cfg);
+        app.set_external_stop_flag(&g_stop_requested);
         if (!app.init()) {
             std::cerr << "Failed to initialize Tome\n";
             return 1;
@@ -500,6 +501,7 @@ int main(int argc, char** argv) {
     tome::hal::kobo::KoboBluetooth bt;
     tome::hal::kobo::KoboSshService ssh;
     tome::ui::App app(display, input, light, wifi, bt, cfg, &ssh);
+    app.set_external_stop_flag(&g_stop_requested);
     if (!app.init()) {
         std::cerr << "Failed to initialize Tome\n";
         return 1;

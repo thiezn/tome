@@ -113,6 +113,10 @@ public:
     //  - Long-pressing (>= unlock_long_press_ms) on the ToggleTouchLock corner unlocks touch.
     UiAction process(const InputEvent& ev);
     UiAction check_timers(uint64_t now_ms);
+    bool has_active_timer() const { return power_down_ && !power_long_fired_; }
+    uint64_t next_timer_deadline_ms() const {
+        return power_down_ms_ + static_cast<uint64_t>(cfg_.power_hold_ms);
+    }
     void reset_state() {
         touch_active_ = false;
         down_corner_ = -1;

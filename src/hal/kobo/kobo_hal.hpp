@@ -45,12 +45,16 @@ public:
 
     void clear(uint8_t gray) override;
     void flush(const Rect& region, RefreshMode mode) override;
+    void draw_stylus_segment(int x0, int y0, int x1, int y1,
+                             int thickness, uint32_t color) override;
     RefreshStats refresh_stats() const override { return stats_; }
 
 private:
+    uint32_t next_marker();
     void map_logical_to_physical(int lx, int ly, int& px, int& py) const;
     Rect logical_rect_to_physical(const Rect& r) const;
     void blit_region_to_fb(const Rect& r);
+    void write_fb_pixel_raw(int lx, int ly, uint32_t eff_rgb);
     void send_epd_update(const Rect& r, RefreshMode mode);
 
     std::string fb_path_;
@@ -74,6 +78,8 @@ private:
     uint32_t update_marker_ = 1;
     uint32_t last_submitted_marker_ = 0;
     std::vector<uint32_t> canvas_;
+    std::vector<uint32_t> prev_presented_;
+    bool prev_valid_ = false;
     RefreshStats stats_{};
 };
 
@@ -98,17 +104,24 @@ private:
         int fd = -1;
         std::string path;
         std::string name;
+        bool grabbed = false;
         bool is_touch = false;
+        bool is_stylus = false;
         bool is_bt_hid = false;
         bool uses_tracking_id = false;
         bool uses_btn_touch = false;
         int current_slot = 0;
+        int mt_tool_type = 0;  // 0=finger, 1=pen, 2=palm
         int min_x = 0;
         int max_x = 1264;
         int min_y = 0;
         int max_y = 1680;
+        int max_pressure = 1024;
         int cur_x = 0;
         int cur_y = 0;
+        int cur_pressure = 0;
+        bool pen_in_range = false;
+        bool pen_is_eraser = false;
         bool touch_down = false;
         bool pending_down = false;
         bool pending_up = false;
@@ -120,6 +133,7 @@ private:
     };
 
     void close_all();
+    void close_device_at(std::size_t idx);
     void open_device(const std::string& path);
     void transform_touch(int raw_x, int raw_y, const InputDevice& dev, int& out_x, int& out_y) const;
     KeyCode map_physical_key(uint16_t code) const;
@@ -130,6 +144,7 @@ private:
     int fb_rotate_ = 1;
     int epoll_fd_ = -1;
     int inotify_fd_ = -1;
+    PalmRejectionFilter palm_filter_{};
     std::vector<InputDevice> devices_;
     std::deque<InputEvent> pending_events_;
 };

@@ -1,6 +1,7 @@
 #include "hal/mock/mock_hal.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <fstream>
 
 namespace tome::hal::mock {
@@ -25,6 +26,7 @@ void MockDisplay::set_rotation(int degrees) {
         buffer_.assign(static_cast<std::size_t>(width_) * height_, 0x00FFFFFFu);
         presented_.assign(static_cast<std::size_t>(width_) * height_, 0x00FFFFFFu);
     }
+    presented_valid_ = false;
 }
 
 void MockDisplay::set_dark_mode(bool enabled) {
@@ -45,9 +47,27 @@ void MockDisplay::flush(const Rect& region, RefreshMode mode) {
     if (clipped.empty()) return;
 
     RefreshMode effective = mode;
-    if (mode == RefreshMode::StandardText) {
+    if (mode == RefreshMode::StandardText || mode == RefreshMode::Color) {
         if (stats_.turns_since_full + 1 >= static_cast<uint64_t>(full_refresh_interval_)) {
             effective = RefreshMode::FullCleanup;
+        }
+    }
+
+    // Slate-style minimal dirty-region diffing against previously presented framebuffer.
+    if (effective != RefreshMode::FullCleanup && presented_valid_) {
+        Rect dirty = compute_dirty_rect(buffer_.data(), presented_.data(),
+                                        width_, height_, clipped, dark_mode_);
+        if (dirty.empty()) {
+            ++stats_.skipped_noop_refreshes;
+            return;
+        }
+        clipped = dirty;
+        if (effective == RefreshMode::Color) {
+            int x0 = clipped.x & ~1;
+            int y0 = clipped.y & ~1;
+            int x1 = std::min(width_, (clipped.x + clipped.w + 1) & ~1);
+            int y1 = std::min(height_, (clipped.y + clipped.h + 1) & ~1);
+            clipped = {x0, y0, x1 - x0, y1 - y0};
         }
     }
 
@@ -61,19 +81,76 @@ void MockDisplay::flush(const Rect& region, RefreshMode mode) {
             presented_[row + x] = px;
         }
     }
+    if (clipped.x == 0 && clipped.y == 0 && clipped.w == width_ && clipped.h == height_) {
+        presented_valid_ = true;
+    }
 
+    stats_.pixels_updated += static_cast<uint64_t>(clipped.w) * static_cast<uint64_t>(clipped.h);
     if (effective == RefreshMode::FullCleanup) {
         ++stats_.full_refreshes;
         stats_.turns_since_full = 0;
-    } else if (effective == RefreshMode::FastMono) {
+    } else if (effective == RefreshMode::FastMono || effective == RefreshMode::FastStylus) {
         ++stats_.fast_refreshes;
         ++stats_.partial_refreshes;
+        if (effective == RefreshMode::FastStylus) ++stats_.stylus_flushes;
+    } else if (effective == RefreshMode::Color) {
+        ++stats_.color_refreshes;
+        ++stats_.partial_refreshes;
+        ++stats_.turns_since_full;
     } else {
         ++stats_.partial_refreshes;
         ++stats_.turns_since_full;
     }
     stats_.last_mode = effective;
     stats_.last_region = clipped;
+}
+
+void MockDisplay::draw_stylus_segment(int x0, int y0, int x1, int y1,
+                                      int thickness, uint32_t color) {
+    if (width_ <= 0 || height_ <= 0 || thickness <= 0) return;
+    const uint32_t raw_rgb = color & 0x00FFFFFFu;
+    const uint32_t eff_rgb = dark_mode_ ? ((~raw_rgb) & 0x00FFFFFFu) : raw_rgb;
+    const int half = thickness / 2;
+    int dx = std::abs(x1 - x0);
+    int sx = (x0 < x1) ? 1 : -1;
+    int dy = -std::abs(y1 - y0);
+    int sy = (y0 < y1) ? 1 : -1;
+    int err = dx + dy;
+
+    int min_x = std::min(x0, x1) - half;
+    int min_y = std::min(y0, y1) - half;
+    int max_x = std::max(x0, x1) + half;
+    int max_y = std::max(y0, y1) + half;
+
+    int cx = x0;
+    int cy = y0;
+    while (true) {
+        for (int oy = -half; oy <= half; ++oy) {
+            int py = cy + oy;
+            if (py < 0 || py >= height_) continue;
+            const std::size_t row = static_cast<std::size_t>(py) * width_;
+            for (int ox = -half; ox <= half; ++ox) {
+                int px = cx + ox;
+                if (px < 0 || px >= width_) continue;
+                buffer_[row + px] = raw_rgb;
+                presented_[row + px] = eff_rgb;
+            }
+        }
+        if (cx == x1 && cy == y1) break;
+        int e2 = 2 * err;
+        if (e2 >= dy) { err += dy; cx += sx; }
+        if (e2 <= dx) { err += dx; cy += sy; }
+    }
+
+    Rect bbox = Rect{min_x, min_y, max_x - min_x + 1, max_y - min_y + 1}
+                    .intersected({0, 0, width_, height_});
+    if (bbox.empty()) return;
+    stats_.pixels_updated += static_cast<uint64_t>(bbox.w) * static_cast<uint64_t>(bbox.h);
+    ++stats_.stylus_flushes;
+    ++stats_.fast_refreshes;
+    ++stats_.partial_refreshes;
+    stats_.last_mode = RefreshMode::FastStylus;
+    stats_.last_region = bbox;
 }
 
 uint32_t MockDisplay::presented_pixel(int x, int y) const {

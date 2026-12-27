@@ -12,7 +12,16 @@ LOG_FILE="${TOME_DIR}/tome.log"
 CHROOT_DIR="/tmp/tome_root"
 
 # Detach from parent signals so stopping nickel does not kill this launcher.
-trap '' HUP TERM
+trap '' HUP
+on_launcher_term() {
+    echo "Launcher received TERM/INT — cleaning up"
+    if [ "${TOME_SUSPEND_NICKEL:-0}" = "1" ]; then
+        killall -CONT nickel hindenburg sickel fickel adobehost foxitpdf iink 2>/dev/null || true
+    fi
+    cleanup_mounts
+    exit 0
+}
+trap on_launcher_term TERM INT
 
 # Rotate log if larger than 256 KB.
 if [ -e "${LOG_FILE}" ] && [ "$(wc -c < "${LOG_FILE}")" -gt 262144 ]; then
@@ -44,11 +53,30 @@ cleanup_mounts() {
     done
 }
 
-# Stop stock nickel UI cleanly while keeping kernel drivers and dbus/bluez alive.
+# Stop or suspend stock nickel UI cleanly while keeping kernel drivers and dbus/bluez alive.
+# Set TOME_SUSPEND_NICKEL=1 to use SIGSTOP/SIGCONT instead of kill-and-restart.
 sync
-killall -TERM nickel hindenburg sickel fickel adobehost foxitpdf iink dhcpcd-dbus dhcpcd fmon 2>/dev/null || true
-sleep 1
-killall -KILL nickel 2>/dev/null || true
+SUSPEND_NICKEL="${TOME_SUSPEND_NICKEL:-0}"
+if [ "${SUSPEND_NICKEL}" = "1" ]; then
+    echo "Suspending stock Nickel processes (SIGSTOP)"
+    killall -STOP nickel hindenburg sickel fickel adobehost foxitpdf iink 2>/dev/null || true
+else
+    killall -TERM nickel hindenburg sickel fickel adobehost foxitpdf iink dhcpcd-dbus dhcpcd fmon 2>/dev/null || true
+    WAIT_COUNT=0
+    while [ "${WAIT_COUNT}" -lt 20 ] && pidof nickel >/dev/null 2>&1; do
+        sleep 0.1 2>/dev/null || sleep 1
+        WAIT_COUNT=$((WAIT_COUNT + 1))
+    done
+    if pidof nickel >/dev/null 2>&1; then
+        echo "Nickel still running after TERM wait; sending SIGKILL"
+        killall -KILL nickel 2>/dev/null || true
+        WAIT_COUNT=0
+        while [ "${WAIT_COUNT}" -lt 10 ] && pidof nickel >/dev/null 2>&1; do
+            sleep 0.1 2>/dev/null || sleep 1
+            WAIT_COUNT=$((WAIT_COUNT + 1))
+        done
+    fi
+fi
 
 # Bind-mount kernel/device interfaces and onboard book partition into minimal runtime root.
 mount --rbind /dev "${CHROOT_DIR}/dev" 2>/dev/null || mount -o bind /dev "${CHROOT_DIR}/dev"
@@ -130,6 +158,13 @@ fi
 if [ "${EXIT_CODE}" -eq 43 ]; then
     echo "Power off requested (exit 43)"
     poweroff -f
+    exit 0
+fi
+
+if [ "${SUSPEND_NICKEL}" = "1" ] && pidof nickel >/dev/null 2>&1; then
+    echo "Resuming suspended Nickel processes (SIGCONT)"
+    killall -CONT nickel hindenburg sickel fickel adobehost foxitpdf iink 2>/dev/null || true
+    command -v udevadm >/dev/null 2>&1 && udevadm trigger &
     exit 0
 fi
 

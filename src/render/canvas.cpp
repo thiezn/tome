@@ -1,4 +1,5 @@
 #include "render/canvas.hpp"
+#include "render/kaleido_color.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -213,6 +214,9 @@ void Canvas::blit_glyph(int baseline_x, int baseline_y, const GlyphBitmap& bmp, 
     const uint32_t fr = (fg_color >> 16) & 0xFFu;
     const uint32_t fg = (fg_color >> 8) & 0xFFu;
     const uint32_t fb = fg_color & 0xFFu;
+    const bool fg_neutral = is_neutral_gray(static_cast<uint8_t>(fr),
+                                            static_cast<uint8_t>(fg),
+                                            static_cast<uint8_t>(fb), 0);
 
     for (int row = 0; row < bmp.height; ++row) {
         int dy = dst_y0 + row;
@@ -221,7 +225,7 @@ void Canvas::blit_glyph(int baseline_x, int baseline_y, const GlyphBitmap& bmp, 
         const uint8_t* alpha_row = bmp.alpha.data() + static_cast<std::size_t>(row) * bmp.width;
 
         for (int col = 0; col < bmp.width; ++col) {
-            uint32_t a = alpha_row[col];
+            uint32_t a = sharpen_eink_glyph_alpha(alpha_row[col]);
             if (a == 0) continue;
             int dx = dst_x0 + col;
             if (dx < 0 || dx >= width_) continue;
@@ -234,10 +238,16 @@ void Canvas::blit_glyph(int baseline_x, int baseline_y, const GlyphBitmap& bmp, 
                 uint32_t bgc = (bg >> 8) & 0xFFu;
                 uint32_t bb = bg & 0xFFu;
                 uint32_t inv = 255u - a;
-                uint32_t rr = (fr * a + br * inv) / 255u;
-                uint32_t rg = (fg * a + bgc * inv) / 255u;
-                uint32_t rb = (fb * a + bb * inv) / 255u;
-                dst_row[dx] = (rr << 16) | (rg << 8) | rb;
+                if (fg_neutral && br == bgc && bgc == bb) {
+                    // Strictly preserve neutral R==G==B to eliminate CFA color bleed on 300 PPI text.
+                    uint32_t g = (fr * a + br * inv + 127u) / 255u;
+                    dst_row[dx] = (g << 16) | (g << 8) | g;
+                } else {
+                    uint32_t rr = (fr * a + br * inv) / 255u;
+                    uint32_t rg = (fg * a + bgc * inv) / 255u;
+                    uint32_t rb = (fb * a + bb * inv) / 255u;
+                    dst_row[dx] = (rr << 16) | (rg << 8) | rb;
+                }
             }
         }
     }
@@ -317,9 +327,7 @@ void Canvas::blit_rgba(const hal::Rect& dst, const uint8_t* rgba_src, int src_w,
             int sx = ((x - dst.x) * src_w) / std::max(1, dst.w);
             if (sx < 0 || sx >= src_w) continue;
             const uint8_t* p = src_row + sx * 4;
-            dst_row[x] = (static_cast<uint32_t>(p[0]) << 16) |
-                         (static_cast<uint32_t>(p[1]) << 8) |
-                         static_cast<uint32_t>(p[2]);
+            dst_row[x] = map_kaleido_pixel(p[0], p[1], p[2], x, y);
         }
     }
 }
