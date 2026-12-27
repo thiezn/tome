@@ -88,12 +88,17 @@ for helper in dropbear dropbearkey scp; do
     fi
 done
 
-# Sync SSH authorized_keys for dropbear running on the real rootfs.
+# Sync SSH authorized_keys to all candidate root home directories (Kobo root home is often `/`)
+# and into ${TOME_RUNTIME}/ssh for explicit `dropbear -D` lookup.
 if [ -f "${TOME_DIR}/ssh/authorized_keys" ]; then
-    mkdir -p /root/.ssh
-    cp -f "${TOME_DIR}/ssh/authorized_keys" /root/.ssh/authorized_keys
-    chmod 700 /root/.ssh
-    chmod 600 /root/.ssh/authorized_keys
+    ROOT_HOME="$(awk -F: '$1 == "root" { print $6; exit }' /etc/passwd 2>/dev/null || true)"
+    for ssh_dir in "${ROOT_HOME%/}/.ssh" "/root/.ssh" "/.ssh" "${TOME_RUNTIME}/ssh"; do
+        [ -z "${ssh_dir}" ] && continue
+        mkdir -p "${ssh_dir}" 2>/dev/null || true
+        cp -f "${TOME_DIR}/ssh/authorized_keys" "${ssh_dir}/authorized_keys" 2>/dev/null || true
+        chmod 700 "${ssh_dir}" 2>/dev/null || true
+        chmod 600 "${ssh_dir}/authorized_keys" 2>/dev/null || true
+    done
 fi
 
 # Keep stock rootfs paths clean so child processes (wpa_supplicant, dhcpcd,

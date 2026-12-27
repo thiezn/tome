@@ -130,6 +130,19 @@ void KoboInput::open_device(const std::string& path) {
     dev.is_bt_hid = (lname.find("8bitdo") != std::string::npos ||
                      lname.find("bluetooth") != std::string::npos ||
                      lname.find("gamepad") != std::string::npos);
+    if (!dev.is_bt_hid) {
+        auto slash = path.rfind('/');
+        std::string ev_name = (slash != std::string::npos) ? path.substr(slash + 1) : path;
+        std::string sys_path = "/sys/class/input/" + ev_name;
+        char link_buf[512] = {};
+        ssize_t link_len = readlink(sys_path.c_str(), link_buf, sizeof(link_buf) - 1);
+        if (link_len > 0) {
+            link_buf[link_len] = '\0';
+            if (std::strstr(link_buf, "uhid") != nullptr) {
+                dev.is_bt_hid = true;
+            }
+        }
+    }
 
     bool is_accel = (lname.find("kx122") != std::string::npos ||
                      lname.find("accel") != std::string::npos ||

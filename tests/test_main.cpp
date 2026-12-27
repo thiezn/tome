@@ -1889,6 +1889,92 @@ void test_buttons_accel_autorotate_and_bt_feedback() {
     fs::remove_all(dir);
 }
 
+void test_mtk_bluedroid_dbus_parser() {
+    const std::string sample = R"(method return time=1700000000.000000 sender=:1.42 -> destination=:1.50 serial=7 reply_serial=2
+   array [
+      dict entry(
+         object path "/org/bluez/hci0"
+         array [
+            dict entry(
+               string "org.bluez.Adapter1"
+               array [
+                  dict entry(
+                     string "Powered"
+                     variant                         boolean true
+                  )
+               ]
+            )
+         ]
+      )
+      dict entry(
+         object path "/org/bluez/hci0/dev_E4_17_D8_AA_BB_CC"
+         array [
+            dict entry(
+               string "org.bluez.Device1"
+               array [
+                  dict entry(
+                     string "Address"
+                     variant                         string "E4:17:D8:AA:BB:CC"
+                  )
+                  dict entry(
+                     string "Name"
+                     variant                         string "8BitDo Micro gamepad"
+                  )
+                  dict entry(
+                     string "Paired"
+                     variant                         boolean true
+                  )
+                  dict entry(
+                     string "Connected"
+                     variant                         boolean false
+                  )
+               ]
+            )
+         ]
+      )
+      dict entry(
+         object path "/org/bluez/hci0/dev_11_22_33_44_55_66/service0001"
+         array [
+         ]
+      )
+      dict entry(
+         object path "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"
+         array [
+            dict entry(
+               string "org.bluez.Device1"
+               array [
+                  dict entry(
+                     string "Paired"
+                     variant                         boolean false
+                  )
+                  dict entry(
+                     string "Connected"
+                     variant                         boolean true
+                  )
+               ]
+            )
+         ]
+      )
+   ]
+)";
+
+    auto devs = tome::hal::parse_mtk_bluedroid_objects(sample);
+    CHECK(devs.size() == 2);
+    if (devs.size() == 2) {
+        CHECK(devs[0].mac == "E4:17:D8:AA:BB:CC");
+        CHECK(devs[0].name == "8BitDo Micro gamepad");
+        CHECK(devs[0].paired == true);
+        CHECK(devs[0].connected == false);
+        CHECK(devs[0].is_8bitdo == true);
+
+        CHECK(devs[1].mac == "AA:BB:CC:DD:EE:FF");
+        CHECK(devs[1].name == "AA:BB:CC:DD:EE:FF");  // Unnamed fallback to MAC
+        CHECK(devs[1].paired == false);
+        CHECK(devs[1].connected == true);
+        CHECK(devs[1].is_8bitdo == false);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1916,6 +2002,7 @@ int main() {
     run_test("zero_polling_timeout_and_pdf_prerender", test_zero_polling_timeout_and_pdf_prerender);
     run_test("buttons_accel_autorotate_and_bt_feedback",
              test_buttons_accel_autorotate_and_bt_feedback);
+    run_test("mtk_bluedroid_dbus_parser", test_mtk_bluedroid_dbus_parser);
 
     std::cout << "\nSummary: " << g_passed << " test groups passed, " << g_failed << " assertions failed.\n";
     return g_failed == 0 ? 0 : 1;

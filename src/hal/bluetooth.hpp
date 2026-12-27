@@ -3,7 +3,10 @@
 #include "hal/gesture.hpp"
 #include "hal/input.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -176,6 +179,127 @@ struct BtDevice {
     bool connected = false;
     bool is_8bitdo = false;
 };
+
+// Parse `dbus-send --system --print-reply --dest=com.kobo.mtk.bluedroid /
+// org.freedesktop.DBus.ObjectManager.GetManagedObjects` output into BtDevice entries.
+inline std::vector<BtDevice> parse_mtk_bluedroid_objects(const std::string& dbus_output) {
+    std::vector<BtDevice> devices;
+    if (dbus_output.empty()) return devices;
+
+    bool have_dev = false;
+    BtDevice current{};
+    std::string last_prop;
+
+    auto flush_current = [&]() {
+        if (!have_dev) return;
+        if (current.name.empty()) current.name = current.mac;
+        std::string lower = current.name;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        current.is_8bitdo = (lower.find("8bitdo") != std::string::npos);
+        if (!current.mac.empty()) {
+            devices.push_back(std::move(current));
+        }
+        current = BtDevice{};
+        have_dev = false;
+        last_prop.clear();
+    };
+
+    auto extract_quoted = [](const std::string& line, const std::string& marker,
+                             std::string& out) -> bool {
+        auto pos = line.find(marker);
+        if (pos == std::string::npos) return false;
+        pos += marker.size();
+        auto q1 = line.find('"', pos);
+        if (q1 == std::string::npos) return false;
+        auto q2 = line.find('"', q1 + 1);
+        if (q2 == std::string::npos) return false;
+        out = line.substr(q1 + 1, q2 - q1 - 1);
+        return true;
+    };
+
+    auto parse_bool_variant = [](const std::string& line, bool& out) -> bool {
+        auto pos = line.find("variant");
+        if (pos == std::string::npos) return false;
+        pos = line.find("boolean", pos);
+        if (pos == std::string::npos) return false;
+        pos += 7;
+        while (pos < line.size() && std::isspace(static_cast<unsigned char>(line[pos]))) ++pos;
+        if (line.compare(pos, 4, "true") == 0) {
+            out = true;
+            return true;
+        }
+        if (line.compare(pos, 5, "false") == 0) {
+            out = false;
+            return true;
+        }
+        return false;
+    };
+
+    std::istringstream iss(dbus_output);
+    std::string line;
+    while (std::getline(iss, line)) {
+        std::string obj_path;
+        if (extract_quoted(line, "object path", obj_path)) {
+            const std::string prefix = "/org/bluez/hci0/dev_";
+            if (obj_path.rfind(prefix, 0) == 0) {
+                flush_current();
+                std::string mac = obj_path.substr(prefix.size());
+                // Only accept device root path, not child GATT service/characteristic paths.
+                if (mac.find('/') == std::string::npos) {
+                    std::replace(mac.begin(), mac.end(), '_', ':');
+                    current.mac = mac;
+                    have_dev = true;
+                }
+            }
+            continue;
+        }
+        if (!have_dev) continue;
+
+        if (line.find("string \"Address\"") != std::string::npos) {
+            last_prop = "Address";
+        } else if (line.find("string \"Name\"") != std::string::npos) {
+            last_prop = "Name";
+        } else if (line.find("string \"Paired\"") != std::string::npos) {
+            last_prop = "Paired";
+        } else if (line.find("string \"Connected\"") != std::string::npos) {
+            last_prop = "Connected";
+        } else if (line.find("string \"") != std::string::npos &&
+                   line.find("variant") == std::string::npos) {
+            last_prop.clear();
+        }
+
+        if (last_prop == "Address") {
+            std::string val;
+            if (line.find("variant") != std::string::npos &&
+                extract_quoted(line, "string", val) && !val.empty()) {
+                current.mac = val;
+                last_prop.clear();
+            }
+        } else if (last_prop == "Name") {
+            std::string val;
+            if (line.find("variant") != std::string::npos &&
+                extract_quoted(line, "string", val)) {
+                current.name = val;
+                last_prop.clear();
+            }
+        } else if (last_prop == "Paired") {
+            bool b = false;
+            if (parse_bool_variant(line, b)) {
+                current.paired = b;
+                last_prop.clear();
+            }
+        } else if (last_prop == "Connected") {
+            bool b = false;
+            if (parse_bool_variant(line, b)) {
+                current.connected = b;
+                last_prop.clear();
+            }
+        }
+    }
+    flush_current();
+    return devices;
+}
 
 class BluetoothHAL {
 public:

@@ -21,6 +21,8 @@
 namespace tome::hal::kobo {
 namespace {
 
+constexpr const char* kMtkBtDest = "com.kobo.mtk.bluedroid";
+
 uint64_t monotonic_ms() {
     using namespace std::chrono;
     return static_cast<uint64_t>(
@@ -30,6 +32,11 @@ uint64_t monotonic_ms() {
 bool path_exists(const char* path) {
     struct stat st{};
     return stat(path, &st) == 0;
+}
+
+bool is_mtk_bluedroid() {
+    return path_exists("/dev/stpbt") || path_exists("/dev/wmtWifi") ||
+           path_exists("/drivers/mt8113t-ntx");
 }
 
 bool is_valid_mac(const std::string& mac) {
@@ -42,6 +49,12 @@ bool is_valid_mac(const std::string& mac) {
         }
     }
     return true;
+}
+
+std::string mac_to_dbus_path(const std::string& mac) {
+    std::string suffix = mac;
+    std::replace(suffix.begin(), suffix.end(), ':', '_');
+    return "/org/bluez/hci0/dev_" + suffix;
 }
 
 bool is_exec(const char* path) {
@@ -251,19 +264,27 @@ bool KoboBluetooth::is_powered() const {
     }
 
     bool powered = false;
-    if (!path_exists("/sys/class/bluetooth/hci0")) {
-        cached_powered_ = false;
-        cached_powered_ms_ = now ? now : 1;
-        return false;
-    }
-
-    std::string hci = run_bt_capture_timeout({"hciconfig", "hci0"}, 1000);
-    if (hci.find("UP RUNNING") != std::string::npos) {
-        powered = true;
-    } else if (run_bt_timeout({"pidof", "bluetoothd"}, 500) == 0) {
-        std::string out = run_bt_capture_timeout({"bluetoothctl", "show"}, 1500);
-        if (out.find("Powered: yes") != std::string::npos) {
+    if (is_mtk_bluedroid()) {
+        std::string out = run_bt_capture_timeout(
+            {"dbus-send", "--system", "--print-reply",
+             std::string("--dest=") + kMtkBtDest,
+             "/org/bluez/hci0",
+             "org.freedesktop.DBus.Properties.Get",
+             "string:org.bluez.Adapter1",
+             "string:Powered"},
+            1500);
+        powered = (out.find("boolean true") != std::string::npos);
+    } else if (!path_exists("/sys/class/bluetooth/hci0")) {
+        powered = false;
+    } else {
+        std::string hci = run_bt_capture_timeout({"hciconfig", "hci0"}, 1000);
+        if (hci.find("UP RUNNING") != std::string::npos) {
             powered = true;
+        } else if (run_bt_timeout({"pidof", "bluetoothd"}, 500) == 0) {
+            std::string out = run_bt_capture_timeout({"bluetoothctl", "show"}, 1500);
+            if (out.find("Powered: yes") != std::string::npos) {
+                powered = true;
+            }
         }
     }
 
@@ -274,6 +295,67 @@ bool KoboBluetooth::is_powered() const {
 
 bool KoboBluetooth::set_powered(bool on) {
     cached_powered_ms_ = 0;  // Invalidate cache.
+
+    if (is_mtk_bluedroid()) {
+        if (on) {
+            int rc1 = -1;
+            std::string out1 = run_bt_capture_timeout(
+                {"dbus-send", "--system", "--print-reply",
+                 std::string("--dest=") + kMtkBtDest,
+                 "/",
+                 "com.kobo.bluetooth.BluedroidManager1.On"},
+                5000, true, &rc1);
+            if (rc1 != 0) {
+                std::fprintf(stderr, "[KoboBt] BluedroidManager1.On rc=%d out=%s\n",
+                             rc1, out1.c_str());
+            }
+
+            int rc2 = -1;
+            std::string out2 = run_bt_capture_timeout(
+                {"dbus-send", "--system", "--print-reply",
+                 std::string("--dest=") + kMtkBtDest,
+                 "/org/bluez/hci0",
+                 "org.freedesktop.DBus.Properties.Set",
+                 "string:org.bluez.Adapter1",
+                 "string:Powered",
+                 "variant:boolean:true"},
+                3000, true, &rc2);
+            if (rc2 != 0) {
+                std::fprintf(stderr, "[KoboBt] Adapter1.Powered=true rc=%d out=%s\n",
+                             rc2, out2.c_str());
+            }
+
+            cached_powered_ms_ = 0;
+            bool powered = is_powered();
+            if (!powered) {
+                usleep(400000);
+                cached_powered_ms_ = 0;
+                powered = is_powered();
+            }
+            std::fprintf(stderr, "[KoboBt] mtk set_powered(1) -> %d\n", powered ? 1 : 0);
+            return powered;
+        }
+
+        (void)run_bt_timeout(
+            {"dbus-send", "--system", "--print-reply",
+             std::string("--dest=") + kMtkBtDest,
+             "/org/bluez/hci0",
+             "org.freedesktop.DBus.Properties.Set",
+             "string:org.bluez.Adapter1",
+             "string:Powered",
+             "variant:boolean:false"},
+            3000);
+        (void)run_bt_timeout(
+            {"dbus-send", "--system", "--print-reply",
+             std::string("--dest=") + kMtkBtDest,
+             "/",
+             "com.kobo.bluetooth.BluedroidManager1.Off"},
+            3000);
+        cached_powered_ms_ = 0;
+        bool powered = is_powered();
+        std::fprintf(stderr, "[KoboBt] mtk set_powered(0) -> powered=%d\n", powered ? 1 : 0);
+        return !powered;
+    }
 
     if (on) {
         (void)run_bt_timeout({"rfkill", "unblock", "bluetooth"}, 1000);
@@ -319,6 +401,30 @@ bool KoboBluetooth::set_powered(bool on) {
 }
 
 std::vector<BtDevice> KoboBluetooth::scan(int timeout_sec) {
+    if (is_mtk_bluedroid()) {
+        int t = std::clamp(timeout_sec, 1, 15);
+        (void)run_bt_timeout(
+            {"dbus-send", "--system", "--print-reply",
+             std::string("--dest=") + kMtkBtDest,
+             "/org/bluez/hci0",
+             "org.bluez.Adapter1.StartDiscovery"},
+            3000);
+        sleep(static_cast<unsigned int>(t));
+        (void)run_bt_timeout(
+            {"dbus-send", "--system", "--print-reply",
+             std::string("--dest=") + kMtkBtDest,
+             "/org/bluez/hci0",
+             "org.bluez.Adapter1.StopDiscovery"},
+            3000);
+        std::string out = run_bt_capture_timeout(
+            {"dbus-send", "--system", "--print-reply",
+             std::string("--dest=") + kMtkBtDest,
+             "/",
+             "org.freedesktop.DBus.ObjectManager.GetManagedObjects"},
+            3000);
+        return parse_mtk_bluedroid_objects(out);
+    }
+
     int t = std::clamp(timeout_sec, 1, 30);
     if (run_bt_timeout({"pidof", "bluetoothd"}, 500) != 0) {
         return {};
@@ -335,6 +441,30 @@ std::vector<BtDevice> KoboBluetooth::scan(int timeout_sec) {
 
 bool KoboBluetooth::pair_and_connect(const std::string& mac) {
     if (!is_valid_mac(mac)) return false;
+    if (is_mtk_bluedroid()) {
+        std::string dev_path = mac_to_dbus_path(mac);
+        (void)run_bt_timeout(
+            {"dbus-send", "--system", "--print-reply",
+             std::string("--dest=") + kMtkBtDest,
+             dev_path,
+             "org.freedesktop.DBus.Properties.Set",
+             "string:org.bluez.Device1",
+             "string:Trusted",
+             "variant:boolean:true"},
+            3000);
+        (void)run_bt_timeout(
+            {"dbus-send", "--system", "--print-reply",
+             std::string("--dest=") + kMtkBtDest,
+             dev_path,
+             "org.bluez.Device1.Pair"},
+            6000);
+        return run_bt_timeout(
+                   {"dbus-send", "--system", "--print-reply",
+                    std::string("--dest=") + kMtkBtDest,
+                    dev_path,
+                    "org.bluez.Device1.Connect"},
+                   8000) == 0;
+    }
     (void)run_bt_timeout({"bluetoothctl", "pair", mac}, 5000);
     (void)run_bt_timeout({"bluetoothctl", "trust", mac}, 5000);
     return run_bt_timeout({"bluetoothctl", "connect", mac}, 5000) == 0;
@@ -342,10 +472,36 @@ bool KoboBluetooth::pair_and_connect(const std::string& mac) {
 
 bool KoboBluetooth::disconnect(const std::string& mac) {
     if (!is_valid_mac(mac)) return false;
+    if (is_mtk_bluedroid()) {
+        std::string dev_path = mac_to_dbus_path(mac);
+        return run_bt_timeout(
+                   {"dbus-send", "--system", "--print-reply",
+                    std::string("--dest=") + kMtkBtDest,
+                    dev_path,
+                    "org.bluez.Device1.Disconnect"},
+                   5000) == 0;
+    }
     return run_bt_timeout({"bluetoothctl", "disconnect", mac}, 5000) == 0;
 }
 
 std::vector<BtDevice> KoboBluetooth::known_devices() const {
+    if (is_mtk_bluedroid()) {
+        if (!is_powered()) return {};
+        std::string out = run_bt_capture_timeout(
+            {"dbus-send", "--system", "--print-reply",
+             std::string("--dest=") + kMtkBtDest,
+             "/",
+             "org.freedesktop.DBus.ObjectManager.GetManagedObjects"},
+            2000);
+        auto all = parse_mtk_bluedroid_objects(out);
+        std::vector<BtDevice> filtered;
+        for (auto& d : all) {
+            if (d.paired || d.connected) {
+                filtered.push_back(std::move(d));
+            }
+        }
+        return filtered;
+    }
     if (run_bt_timeout({"pidof", "bluetoothd"}, 500) != 0) {
         return {};
     }

@@ -112,6 +112,11 @@ bool KoboSshService::start() {
     if (auth_mode_ == SshAuthMode::KeyOnly) {
         args.push_back("-s");  // Disable password logins
     }
+    struct stat auth_st{};
+    if (stat("/tmp/tome_runtime/ssh/authorized_keys", &auth_st) == 0) {
+        args.push_back("-D");
+        args.push_back("/tmp/tome_runtime/ssh");
+    }
     if (run_ssh_cmd(args) != 0) {
         return false;
     }
