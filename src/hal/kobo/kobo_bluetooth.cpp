@@ -2,12 +2,17 @@
 
 #include "hal/kobo/kobo_hal.hpp"
 
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <set>
 #include <sstream>
@@ -15,6 +20,17 @@
 
 namespace tome::hal::kobo {
 namespace {
+
+uint64_t monotonic_ms() {
+    using namespace std::chrono;
+    return static_cast<uint64_t>(
+        duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+bool path_exists(const char* path) {
+    struct stat st{};
+    return stat(path, &st) == 0;
+}
 
 bool is_valid_mac(const std::string& mac) {
     if (mac.size() != 17) return false;
@@ -33,10 +49,20 @@ bool is_exec(const char* path) {
     return stat(path, &st) == 0 && (st.st_mode & S_IXUSR);
 }
 
-int run_bt(const std::vector<std::string>& args) {
+void redirect_stdin_devnull() {
+    int devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (devnull >= 0) {
+        dup2(devnull, STDIN_FILENO);
+        if (devnull > STDERR_FILENO) close(devnull);
+    }
+}
+
+int run_bt_timeout(const std::vector<std::string>& args, int timeout_ms) {
+    if (args.empty()) return -1;
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
+        redirect_stdin_devnull();
         std::vector<char*> argv;
         argv.reserve(args.size() + 1);
         for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
@@ -44,21 +70,32 @@ int run_bt(const std::vector<std::string>& args) {
         execvp(argv[0], argv.data());
         _exit(127);
     }
-    int status = 0;
-    if (waitpid(pid, &status, 0) < 0) return -1;
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-}
 
-void spawn_bt_daemon(const char* path) {
-    pid_t pid = fork();
-    if (pid == 0) {
-        setsid();
-        execl(path, path, nullptr);
-        _exit(127);
+    const uint64_t deadline = monotonic_ms() + static_cast<uint64_t>(std::max(100, timeout_ms));
+    int status = 0;
+    while (true) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) {
+            return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        }
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (monotonic_ms() >= deadline) {
+            std::fprintf(stderr, "[KoboBt] timeout (%dms): %s\n", timeout_ms, args[0].c_str());
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+            return -1;
+        }
+        usleep(20000);
     }
 }
 
-std::string run_bt_capture(const std::vector<std::string>& args) {
+std::string run_bt_capture_timeout(const std::vector<std::string>& args, int timeout_ms,
+                                   bool merge_stderr = false, int* exit_code = nullptr) {
+    if (exit_code) *exit_code = -1;
+    if (args.empty()) return {};
     int pipefd[2];
     if (pipe(pipefd) != 0) return {};
     pid_t pid = fork();
@@ -68,7 +105,9 @@ std::string run_bt_capture(const std::vector<std::string>& args) {
         return {};
     }
     if (pid == 0) {
+        redirect_stdin_devnull();
         dup2(pipefd[1], STDOUT_FILENO);
+        if (merge_stderr) dup2(pipefd[1], STDERR_FILENO);
         close(pipefd[0]);
         close(pipefd[1]);
         std::vector<char*> argv;
@@ -79,16 +118,99 @@ std::string run_bt_capture(const std::vector<std::string>& args) {
         _exit(127);
     }
     close(pipefd[1]);
+
+    int flags = fcntl(pipefd[0], F_GETFL, 0);
+    if (flags >= 0) fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
+
+    const uint64_t deadline = monotonic_ms() + static_cast<uint64_t>(std::max(100, timeout_ms));
     std::string out;
     char buf[512];
-    ssize_t n = 0;
-    while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
-        out.append(buf, static_cast<std::size_t>(n));
+    bool timed_out = false;
+    bool pipe_open = true;
+
+    while (pipe_open) {
+        uint64_t now = monotonic_ms();
+        if (now >= deadline) {
+            timed_out = true;
+            break;
+        }
+        int rem = static_cast<int>(std::min<uint64_t>(deadline - now, 100ULL));
+        struct pollfd pfd{};
+        pfd.fd = pipefd[0];
+        pfd.events = POLLIN | POLLHUP | POLLERR;
+        int pr = poll(&pfd, 1, rem);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr > 0) {
+            while (true) {
+                ssize_t n = read(pipefd[0], buf, sizeof(buf));
+                if (n > 0) {
+                    out.append(buf, static_cast<std::size_t>(n));
+                } else if (n == 0) {
+                    pipe_open = false;
+                    break;
+                } else {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    if (errno == EINTR) continue;
+                    pipe_open = false;
+                    break;
+                }
+            }
+        }
     }
     close(pipefd[0]);
+
+    int status = 0;
+    if (timed_out) {
+        std::fprintf(stderr, "[KoboBt] timeout (%dms): %s\n", timeout_ms, args[0].c_str());
+        kill(pid, SIGKILL);
+        waitpid(pid, &status, 0);
+        return out;
+    }
+
+    while (true) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) break;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (monotonic_ms() >= deadline) {
+            std::fprintf(stderr, "[KoboBt] wait timeout (%dms): %s\n", timeout_ms, args[0].c_str());
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+            break;
+        }
+        usleep(10000);
+    }
+    if (exit_code && WIFEXITED(status)) {
+        *exit_code = WEXITSTATUS(status);
+    }
+    return out;
+}
+
+void spawn_bt_daemon(const char* path) {
+    pid_t pid = fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        setsid();
+        pid_t grand = fork();
+        if (grand < 0) _exit(127);
+        if (grand > 0) _exit(0);
+        int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        execl(path, path, nullptr);
+        _exit(127);
+    }
     int status = 0;
     waitpid(pid, &status, 0);
-    return out;
 }
 
 std::vector<BtDevice> parse_devices(const std::string& text) {
@@ -113,7 +235,8 @@ std::vector<BtDevice> parse_devices(const std::string& text) {
 
 std::set<std::string> connected_macs() {
     std::set<std::string> macs;
-    for (const auto& d : parse_devices(run_bt_capture({"bluetoothctl", "devices", "Connected"}))) {
+    for (const auto& d :
+         parse_devices(run_bt_capture_timeout({"bluetoothctl", "devices", "Connected"}, 1500))) {
         macs.insert(d.mac);
     }
     return macs;
@@ -122,18 +245,39 @@ std::set<std::string> connected_macs() {
 }  // namespace
 
 bool KoboBluetooth::is_powered() const {
-    std::string out = run_bt_capture({"bluetoothctl", "show"});
-    if (out.find("Powered: yes") != std::string::npos) return true;
-    if (out.find("Powered: no") != std::string::npos) return false;
+    uint64_t now = monotonic_ms();
+    if (cached_powered_ms_ != 0 && now >= cached_powered_ms_ && (now - cached_powered_ms_) < 1000ULL) {
+        return cached_powered_;
+    }
 
-    std::string hci = run_bt_capture({"hciconfig", "hci0"});
-    return hci.find("UP RUNNING") != std::string::npos;
+    bool powered = false;
+    if (!path_exists("/sys/class/bluetooth/hci0")) {
+        cached_powered_ = false;
+        cached_powered_ms_ = now ? now : 1;
+        return false;
+    }
+
+    std::string hci = run_bt_capture_timeout({"hciconfig", "hci0"}, 1000);
+    if (hci.find("UP RUNNING") != std::string::npos) {
+        powered = true;
+    } else if (run_bt_timeout({"pidof", "bluetoothd"}, 500) == 0) {
+        std::string out = run_bt_capture_timeout({"bluetoothctl", "show"}, 1500);
+        if (out.find("Powered: yes") != std::string::npos) {
+            powered = true;
+        }
+    }
+
+    cached_powered_ = powered;
+    cached_powered_ms_ = now ? now : 1;
+    return powered;
 }
 
 bool KoboBluetooth::set_powered(bool on) {
+    cached_powered_ms_ = 0;  // Invalidate cache.
+
     if (on) {
-        (void)run_bt({"rfkill", "unblock", "bluetooth"});
-        if (run_bt({"pidof", "bluetoothd"}) != 0) {
+        (void)run_bt_timeout({"rfkill", "unblock", "bluetooth"}, 1000);
+        if (run_bt_timeout({"pidof", "bluetoothd"}, 500) != 0) {
             for (const char* daemon : {
                      "/usr/libexec/bluetooth/bluetoothd",
                      "/usr/sbin/bluetoothd",
@@ -147,19 +291,28 @@ bool KoboBluetooth::set_powered(bool on) {
                 }
             }
         }
-        (void)run_bt({"hciconfig", "hci0", "up"});
-        if (run_bt({"bluetoothctl", "power", "on"}) != 0) {
+        (void)run_bt_timeout({"hciconfig", "hci0", "up"}, 1500);
+        int rc = -1;
+        std::string out =
+            run_bt_capture_timeout({"bluetoothctl", "power", "on"}, 3000, true, &rc);
+        if (rc != 0) {
             usleep(300000);
-            (void)run_bt({"bluetoothctl", "power", "on"});
+            out = run_bt_capture_timeout({"bluetoothctl", "power", "on"}, 3000, true, &rc);
+            if (rc != 0) {
+                std::fprintf(stderr, "[KoboBt] bluetoothctl power on failed (rc=%d): %s\n",
+                             rc, out.c_str());
+            }
         }
+        cached_powered_ms_ = 0;
         bool powered = is_powered();
         std::fprintf(stderr, "[KoboBt] set_powered(1) -> %d\n", powered ? 1 : 0);
         return powered;
     }
 
-    (void)run_bt({"bluetoothctl", "power", "off"});
-    (void)run_bt({"hciconfig", "hci0", "down"});
-    (void)run_bt({"rfkill", "block", "bluetooth"});
+    (void)run_bt_timeout({"bluetoothctl", "power", "off"}, 3000);
+    (void)run_bt_timeout({"hciconfig", "hci0", "down"}, 1500);
+    (void)run_bt_timeout({"rfkill", "block", "bluetooth"}, 1000);
+    cached_powered_ms_ = 0;
     bool powered = is_powered();
     std::fprintf(stderr, "[KoboBt] set_powered(0) -> powered=%d\n", powered ? 1 : 0);
     return !powered;
@@ -167,8 +320,12 @@ bool KoboBluetooth::set_powered(bool on) {
 
 std::vector<BtDevice> KoboBluetooth::scan(int timeout_sec) {
     int t = std::clamp(timeout_sec, 1, 30);
-    (void)run_bt({"bluetoothctl", "--timeout", std::to_string(t), "scan", "on"});
-    auto list = parse_devices(run_bt_capture({"bluetoothctl", "devices"}));
+    if (run_bt_timeout({"pidof", "bluetoothd"}, 500) != 0) {
+        return {};
+    }
+    (void)run_bt_timeout({"bluetoothctl", "--timeout", std::to_string(t), "scan", "on"},
+                         (t + 4) * 1000);
+    auto list = parse_devices(run_bt_capture_timeout({"bluetoothctl", "devices"}, 1500));
     auto conn = connected_macs();
     for (auto& d : list) {
         if (conn.count(d.mac) > 0) d.connected = true;
@@ -178,18 +335,21 @@ std::vector<BtDevice> KoboBluetooth::scan(int timeout_sec) {
 
 bool KoboBluetooth::pair_and_connect(const std::string& mac) {
     if (!is_valid_mac(mac)) return false;
-    (void)run_bt({"bluetoothctl", "pair", mac});
-    (void)run_bt({"bluetoothctl", "trust", mac});
-    return run_bt({"bluetoothctl", "connect", mac}) == 0;
+    (void)run_bt_timeout({"bluetoothctl", "pair", mac}, 5000);
+    (void)run_bt_timeout({"bluetoothctl", "trust", mac}, 5000);
+    return run_bt_timeout({"bluetoothctl", "connect", mac}, 5000) == 0;
 }
 
 bool KoboBluetooth::disconnect(const std::string& mac) {
     if (!is_valid_mac(mac)) return false;
-    return run_bt({"bluetoothctl", "disconnect", mac}) == 0;
+    return run_bt_timeout({"bluetoothctl", "disconnect", mac}, 5000) == 0;
 }
 
 std::vector<BtDevice> KoboBluetooth::known_devices() const {
-    auto list = parse_devices(run_bt_capture({"bluetoothctl", "devices", "Paired"}));
+    if (run_bt_timeout({"pidof", "bluetoothd"}, 500) != 0) {
+        return {};
+    }
+    auto list = parse_devices(run_bt_capture_timeout({"bluetoothctl", "devices", "Paired"}, 1500));
     auto conn = connected_macs();
     for (auto& d : list) {
         d.paired = true;

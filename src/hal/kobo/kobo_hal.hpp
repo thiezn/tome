@@ -247,6 +247,10 @@ public:
     bool pair_and_connect(const std::string& mac) override;
     bool disconnect(const std::string& mac) override;
     std::vector<BtDevice> known_devices() const override;
+
+private:
+    mutable bool cached_powered_ = false;
+    mutable uint64_t cached_powered_ms_ = 0;
 };
 
 class KoboSshService : public SshServiceHAL {
