@@ -190,6 +190,7 @@ public:
     std::vector<BtDevice> scan(int timeout_sec = 5) override;
     bool pair_and_connect(const std::string& mac) override;
     bool disconnect(const std::string& mac) override;
+    bool remove_device(const std::string& mac) override;
     std::vector<BtDevice> known_devices() const override { return devices_; }
 
 private:
@@ -200,7 +201,11 @@ private:
 class MockSshService : public SshServiceHAL {
 public:
     bool is_running() const override { return running_; }
-    bool start() override { running_ = true; return true; }
+    bool start() override {
+        if (auth_mode_ == SshAuthMode::PasswordOnly && password_.empty()) return false;
+        running_ = true;
+        return true;
+    }
     bool stop() override { running_ = false; return true; }
 
     int port() const override { return port_; }
@@ -208,6 +213,9 @@ public:
 
     SshAuthMode auth_mode() const override { return auth_mode_; }
     void set_auth_mode(SshAuthMode mode) override { auth_mode_ = mode; }
+
+    std::string password() const override { return password_; }
+    void set_password(const std::string& password) override { password_ = password; }
 
     std::string local_ip() const override { return running_ ? "192.168.1.42" : ""; }
     int authorized_keys_count() const override { return auth_keys_; }
@@ -220,6 +228,7 @@ private:
     bool running_ = false;
     int port_ = 2222;
     SshAuthMode auth_mode_ = SshAuthMode::KeyOnly;
+    std::string password_;
     int auth_keys_ = 1;
 };
 

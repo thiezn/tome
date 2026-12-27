@@ -373,4 +373,12 @@ bool MockBluetooth::disconnect(const std::string& mac) {
     return false;
 }
 
+bool MockBluetooth::remove_device(const std::string& mac) {
+    auto it = std::find_if(devices_.begin(), devices_.end(),
+                           [&mac](const BtDevice& d) { return d.mac == mac; });
+    if (it == devices_.end()) return false;
+    devices_.erase(it);
+    return true;
+}
+
 }  // namespace tome::hal::mock

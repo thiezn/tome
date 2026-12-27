@@ -17,6 +17,8 @@ struct BookRecord {
     int64_t file_size = 0;
     int64_t mtime = 0;
     int64_t added_at = 0;
+    float percent_finished = 0.0f;
+    bool finished = false;
 };
 
 struct CategorySummary {
@@ -36,6 +38,9 @@ struct ReadingState {
     bool justify = true;
     bool dark_mode = false;
     int64_t last_read_at = 0;
+    float percent_finished = 0.0f;
+    bool finished = false;
+    int koreader_synced = 0;  // 0=native Tome, 1=imported pending first-open resolve, 2=resolved
 };
 
 struct OpdsCatalogRecord {
@@ -87,6 +92,8 @@ public:
     // Per-book reading state & layout settings
     bool save_reading_state(const ReadingState& state);
     bool load_reading_state(int64_t book_id, ReadingState& out) const;
+    // One-off read-only import from KOReader .sdr/metadata.*.lua if book has no reading_state yet.
+    bool import_koreader_if_unopened(int64_t book_id, const std::string& book_path);
 
     // Pagination cache
     bool save_pagination_cache(int64_t book_id, std::size_t chapter_idx,

@@ -441,6 +441,13 @@ std::vector<BtDevice> KoboBluetooth::scan(int timeout_sec) {
 
 bool KoboBluetooth::pair_and_connect(const std::string& mac) {
     if (!is_valid_mac(mac)) return false;
+    bool already_paired = false;
+    for (const auto& d : known_devices()) {
+        if (d.mac == mac && d.paired) {
+            already_paired = true;
+            break;
+        }
+    }
     if (is_mtk_bluedroid()) {
         std::string dev_path = mac_to_dbus_path(mac);
         (void)run_bt_timeout(
@@ -452,20 +459,38 @@ bool KoboBluetooth::pair_and_connect(const std::string& mac) {
              "string:Trusted",
              "variant:boolean:true"},
             3000);
-        (void)run_bt_timeout(
+        if (!already_paired) {
+            int prc = -1;
+            std::string pout = run_bt_capture_timeout(
+                {"dbus-send", "--system", "--print-reply",
+                 std::string("--dest=") + kMtkBtDest,
+                 dev_path,
+                 "org.bluez.Device1.Pair"},
+                6000, true, &prc);
+            if (prc != 0) {
+                std::fprintf(stderr, "[KoboBt] Pair(%s) rc=%d out=%s\n",
+                             mac.c_str(), prc, pout.c_str());
+            }
+        }
+        int crc = -1;
+        std::string cout = run_bt_capture_timeout(
             {"dbus-send", "--system", "--print-reply",
              std::string("--dest=") + kMtkBtDest,
              dev_path,
-             "org.bluez.Device1.Pair"},
-            6000);
-        return run_bt_timeout(
-                   {"dbus-send", "--system", "--print-reply",
-                    std::string("--dest=") + kMtkBtDest,
-                    dev_path,
-                    "org.bluez.Device1.Connect"},
-                   8000) == 0;
+             "org.bluez.Device1.Connect"},
+            8000, true, &crc);
+        if (crc != 0) {
+            if (cout.find("AlreadyConnected") != std::string::npos) {
+                return true;
+            }
+            std::fprintf(stderr, "[KoboBt] Connect(%s) rc=%d out=%s\n",
+                         mac.c_str(), crc, cout.c_str());
+        }
+        return crc == 0;
     }
-    (void)run_bt_timeout({"bluetoothctl", "pair", mac}, 5000);
+    if (!already_paired) {
+        (void)run_bt_timeout({"bluetoothctl", "pair", mac}, 5000);
+    }
     (void)run_bt_timeout({"bluetoothctl", "trust", mac}, 5000);
     return run_bt_timeout({"bluetoothctl", "connect", mac}, 5000) == 0;
 }
@@ -482,6 +507,29 @@ bool KoboBluetooth::disconnect(const std::string& mac) {
                    5000) == 0;
     }
     return run_bt_timeout({"bluetoothctl", "disconnect", mac}, 5000) == 0;
+}
+
+bool KoboBluetooth::remove_device(const std::string& mac) {
+    if (!is_valid_mac(mac)) return false;
+    (void)disconnect(mac);
+    if (is_mtk_bluedroid()) {
+        std::string dev_path = mac_to_dbus_path(mac);
+        int rc = -1;
+        std::string out = run_bt_capture_timeout(
+            {"dbus-send", "--system", "--print-reply",
+             std::string("--dest=") + kMtkBtDest,
+             "/org/bluez/hci0",
+             "org.bluez.Adapter1.RemoveDevice",
+             "objpath:" + dev_path},
+            5000, true, &rc);
+        if (rc != 0) {
+            std::fprintf(stderr, "[KoboBt] RemoveDevice(%s) rc=%d out=%s\n",
+                         mac.c_str(), rc, out.c_str());
+        }
+        return rc == 0;
+    }
+    (void)run_bt_timeout({"bluetoothctl", "untrust", mac}, 3000);
+    return run_bt_timeout({"bluetoothctl", "remove", mac}, 5000) == 0;
 }
 
 std::vector<BtDevice> KoboBluetooth::known_devices() const {

@@ -6,7 +6,8 @@ namespace tome::hal {
 
 enum class SshAuthMode {
     KeyOnly = 0,
-    PasswordAndKey = 1
+    PasswordAndKey = 1,
+    PasswordOnly = 2
 };
 
 class SshServiceHAL {
@@ -22,6 +23,9 @@ public:
 
     virtual SshAuthMode auth_mode() const = 0;
     virtual void set_auth_mode(SshAuthMode mode) = 0;
+
+    virtual std::string password() const = 0;
+    virtual void set_password(const std::string& password) = 0;
 
     virtual std::string local_ip() const = 0;
     virtual int authorized_keys_count() const = 0;

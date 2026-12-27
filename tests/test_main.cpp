@@ -7,6 +7,7 @@
 #include "layout/hyphenator.hpp"
 #include "layout/paginator.hpp"
 #include "library/database.hpp"
+#include "library/koreader_sync.hpp"
 #include "net/opds_client.hpp"
 #include "render/canvas.hpp"
 #include "render/font_manager.hpp"
@@ -1938,6 +1939,28 @@ void test_mtk_bluedroid_dbus_parser() {
          ]
       )
       dict entry(
+         object path "/org/bluez/hci0/dev_4A_F9_7A_B2_F6_69"
+         array [
+            dict entry(
+               string "org.bluez.Device1"
+               array [
+                  dict entry(
+                     string "Name"
+                     variant                         string ""
+                  )
+                  dict entry(
+                     string "Paired"
+                     variant                         boolean false
+                  )
+                  dict entry(
+                     string "Connected"
+                     variant                         boolean false
+                  )
+               ]
+            )
+         ]
+      )
+      dict entry(
          object path "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"
          array [
             dict entry(
@@ -1975,6 +1998,285 @@ void test_mtk_bluedroid_dbus_parser() {
     }
 }
 
+void test_bt_kmode_forget_and_ssh_password_only() {
+    using tome::hal::Bt8BitDoButton;
+    using tome::hal::bt8bitdo_from_raw_code;
+
+    // 8BitDo Micro K-mode factory default letter codes
+    CHECK(bt8bitdo_from_raw_code(46) == Bt8BitDoButton::Up);     // KEY_C
+    CHECK(bt8bitdo_from_raw_code(32) == Bt8BitDoButton::Down);   // KEY_D
+    CHECK(bt8bitdo_from_raw_code(18) == Bt8BitDoButton::Left);   // KEY_E
+    CHECK(bt8bitdo_from_raw_code(33) == Bt8BitDoButton::Right);  // KEY_F
+    CHECK(bt8bitdo_from_raw_code(34) == Bt8BitDoButton::A);      // KEY_G
+    CHECK(bt8bitdo_from_raw_code(36) == Bt8BitDoButton::B);      // KEY_J
+    CHECK(bt8bitdo_from_raw_code(35) == Bt8BitDoButton::X);      // KEY_H
+    CHECK(bt8bitdo_from_raw_code(23) == Bt8BitDoButton::Y);      // KEY_I
+    CHECK(bt8bitdo_from_raw_code(37) == Bt8BitDoButton::L);      // KEY_K
+    CHECK(bt8bitdo_from_raw_code(49) == Bt8BitDoButton::L2);     // KEY_N
+    CHECK(bt8bitdo_from_raw_code(50) == Bt8BitDoButton::R);      // KEY_M
+    CHECK(bt8bitdo_from_raw_code(24) == Bt8BitDoButton::R2);     // KEY_O
+    CHECK(bt8bitdo_from_raw_code(38) == Bt8BitDoButton::Minus);  // KEY_L
+    CHECK(bt8bitdo_from_raw_code(31) == Bt8BitDoButton::Plus);   // KEY_S
+
+    fs::path dir = make_temp_dir("bt_ssh_pw");
+    tome::ui::AppConfig cfg;
+    cfg.library_dir = dir.string();
+    cfg.data_dir = (dir / "data").string();
+
+    {
+        tome::hal::mock::MockDisplay disp(1264, 1680, 300);
+        tome::hal::mock::MockInput input;
+        tome::hal::mock::MockFrontlight light;
+        tome::hal::mock::MockPowerWifi wifi;
+        tome::hal::mock::MockBluetooth bt;
+
+        // Direct MockBluetooth::remove_device check
+        CHECK(bt.set_powered(true));
+        auto initial = bt.known_devices();
+        CHECK(!initial.empty());
+        CHECK(bt.pair_and_connect(initial[0].mac));
+        CHECK(!bt.remove_device("00:00:00:00:00:00"));
+
+        tome::ui::App app(disp, input, light, wifi, bt, cfg);
+        CHECK(app.init());
+        app.set_view(tome::ui::AppView::Settings);
+        app.settings_view().open(tome::ui::SettingsTab::Connectivity);
+
+        // Forget button removes paired device from Bluetooth submenu list
+        CHECK(tap_settings_tag(app, input, "conn_bt", 100));
+        CHECK(tap_settings_tag(app, input, "bt_forget_0", 200));
+        CHECK(bt.known_devices().empty());
+
+        // SSH Password Only mode: cannot start with empty password
+        CHECK(tap_settings_tag(app, input, "crumb_1", 300));
+        CHECK(tap_settings_tag(app, input, "conn_ssh", 400));
+        CHECK(tap_settings_tag(app, input, "ssh_auth_2", 500));
+        CHECK(app.ssh_service().auth_mode() == tome::hal::SshAuthMode::PasswordOnly);
+        CHECK(tap_settings_tag(app, input, "ssh_toggle", 600));
+        CHECK(app.ssh_service().is_running() == false);
+        CHECK(app.last_toast() == "Set an SSH password first");
+
+        // Configure password via on-screen keyboard and verify SSH starts & persists
+        CHECK(tap_settings_tag(app, input, "ssh_password", 700));
+        CHECK(app.settings_view().keyboard_open() == true);
+        CHECK(tap_settings_tag(app, input, "kb_key_k", 710));
+        CHECK(tap_settings_tag(app, input, "kb_key_o", 720));
+        CHECK(tap_settings_tag(app, input, "kb_key_b", 730));
+        CHECK(tap_settings_tag(app, input, "kb_key_o", 740));
+        CHECK(tap_settings_tag(app, input, "kb_save", 750));
+        CHECK(app.settings_view().keyboard_open() == false);
+        CHECK(app.ssh_service().password() == "kobo");
+        CHECK(tap_settings_tag(app, input, "ssh_toggle", 760));
+        CHECK(app.ssh_service().is_running() == true);
+        CHECK(app.ssh_service().stop());
+    }
+
+    // Verify persistence across reload
+    {
+        tome::hal::mock::MockDisplay disp(1264, 1680, 300);
+        tome::hal::mock::MockInput input;
+        tome::hal::mock::MockFrontlight light;
+        tome::hal::mock::MockPowerWifi wifi;
+        tome::hal::mock::MockBluetooth bt;
+        tome::ui::App app2(disp, input, light, wifi, bt, cfg);
+        CHECK(app2.init());
+        CHECK(app2.ssh_service().auth_mode() == tome::hal::SshAuthMode::PasswordOnly);
+        CHECK(app2.ssh_service().password() == "kobo");
+    }
+
+    fs::remove_all(dir);
+}
+
+void test_koreader_one_off_sync() {
+    using tome::library::load_koreader_metadata;
+    using tome::library::parse_koreader_metadata_text;
+
+    // 1. Parse realistic KOReader EPUB & PDF metadata snippets
+    const std::string epub_lua = R"(
+return {
+    ["doc_pages"] = 443,
+    ["last_xpointer"] = "/body/DocFragment[7]/body/p[3]/text().295",
+    ["percent_finished"] = 0.57706049778962,
+    ["summary"] = {
+        ["status"] = "reading",
+    },
+}
+)";
+    auto em = parse_koreader_metadata_text(epub_lua);
+    CHECK(em.found);
+    CHECK(em.has_percent);
+    CHECK(std::abs(em.percent_finished - 0.577f) < 0.01f);
+    CHECK(em.doc_pages == 443);
+    CHECK(em.doc_fragment == 7);
+    CHECK(!em.finished);
+
+    const std::string pdf_lua = R"(
+return {
+    ["doc_pages"] = 223,
+    ["last_page"] = 29,
+    ["percent_finished"] = 0.13004484304933,
+    ["summary"] = {
+        ["status"] = "complete",
+    },
+}
+)";
+    auto pm = parse_koreader_metadata_text(pdf_lua);
+    CHECK(pm.found);
+    CHECK(pm.last_page == 29);
+    CHECK(pm.doc_pages == 223);
+    CHECK(pm.finished);
+
+    // 2. End-to-end one-off sync via scan_library_dir & App::open_book
+    fs::path dir = make_temp_dir("ko_sync");
+    fs::path books_dir = dir / ".books" / "SciFi";
+    fs::create_directories(books_dir);
+
+    fs::path book1 = books_dir / "Novel.EPUB";
+    fs::path book1_sdr = books_dir / "Novel.sdr";
+    fs::create_directories(book1_sdr);
+    {
+        std::ofstream out(book1);
+        for (int i = 0; i < 6; ++i) {
+            out << "# Chapter " << (i + 1) << "\n\n";
+            for (int p = 0; p < 18; ++p) {
+                out << "Paragraph " << p << " in chapter " << (i + 1)
+                    << " with enough words to create multiple pages on screen for testing. ";
+            }
+            out << "\n\n";
+        }
+    }
+    {
+        std::ofstream out(book1_sdr / "metadata.EPUB.lua");
+        out << R"(
+return {
+    ["percent_finished"] = 0.5,
+    ["last_xpointer"] = "/body/DocFragment[3]/body/p[1]/text().0",
+    ["summary"] = { ["status"] = "reading" },
+}
+)";
+    }
+
+    // Book 2: finished via status = "complete"
+    fs::path book2 = books_dir / "Finished.md";
+    fs::path book2_sdr = books_dir / "Finished.sdr";
+    fs::create_directories(book2_sdr);
+    {
+        std::ofstream out(book2);
+        out << "# Done Book\n\nSome completed reading text.\n";
+    }
+    {
+        std::ofstream out(book2_sdr / "metadata.md.lua");
+        out << R"(
+return {
+    ["percent_finished"] = 0.99,
+    ["summary"] = { ["status"] = "complete" },
+}
+)";
+    }
+
+    // Book 3: no .sdr directory
+    fs::path book3 = books_dir / "Plain.md";
+    {
+        std::ofstream out(book3);
+        out << "# Plain Book\n\nNo sidecar metadata here.\n";
+    }
+
+    CHECK(!load_koreader_metadata(book3.string()).found);
+
+    tome::ui::AppConfig cfg;
+    cfg.library_dir = dir.string();
+    cfg.data_dir = (dir / "data").string();
+
+    tome::hal::mock::MockDisplay disp(1264, 1680, 300);
+    tome::hal::mock::MockInput input;
+    tome::hal::mock::MockFrontlight light;
+    tome::hal::mock::MockPowerWifi wifi;
+    tome::hal::mock::MockBluetooth bt;
+    tome::ui::App app(disp, input, light, wifi, bt, cfg);
+    CHECK(app.init());
+
+    // Verify scan imported metadata into DB & list_books()
+    tome::library::BookRecord r1, r2, r3;
+    CHECK(app.database().get_book_by_path(book1.string(), r1));
+    CHECK(app.database().get_book_by_path(book2.string(), r2));
+    CHECK(app.database().get_book_by_path(book3.string(), r3));
+
+    tome::library::ReadingState s1, s2, s3;
+    CHECK(app.database().load_reading_state(r1.id, s1));
+    CHECK(s1.koreader_synced == 1);
+    CHECK(std::abs(s1.percent_finished - 0.5f) < 0.01f);
+    CHECK(!s1.finished);
+
+    CHECK(app.database().load_reading_state(r2.id, s2));
+    CHECK(s2.koreader_synced == 1);
+    CHECK(s2.finished == true);
+
+    CHECK(!app.database().load_reading_state(r3.id, s3));
+
+    bool saw_b1_pct = false, saw_b2_fin = false;
+    for (const auto& b : app.database().list_books()) {
+        if (b.id == r1.id && std::abs(b.percent_finished - 0.5f) < 0.01f) saw_b1_pct = true;
+        if (b.id == r2.id && b.finished) saw_b2_fin = true;
+    }
+    CHECK(saw_b1_pct);
+    CHECK(saw_b2_fin);
+
+    // Open book1 (note: markdown content stored in .EPUB? Use book2/markdown? Check!)
+    // Actually open_book dispatches by extension, so rename test check to a .md with .sdr for real open!
+    fs::path book4 = books_dir / "OpenSync.md";
+    fs::path book4_sdr = books_dir / "OpenSync.sdr";
+    fs::create_directories(book4_sdr);
+    {
+        std::ofstream out(book4);
+        out << "# Open Sync\n\n";
+        for (int i = 0; i < 60; ++i) {
+            out << "## Section " << i << "\n\n"
+                << "This is a long paragraph designed to span many pages so that a 50 percent "
+                << "KOReader sync lands strictly past the first page of the document. "
+                << "More filler words to make pagination deterministic and multi-page.\n\n";
+        }
+    }
+    {
+        std::ofstream out(book4_sdr / "metadata.md.lua");
+        out << R"(
+return {
+    ["percent_finished"] = 0.5,
+    ["summary"] = { ["status"] = "reading" },
+}
+)";
+    }
+
+    CHECK(app.open_book(book4.string()));
+    tome::library::BookRecord r4;
+    CHECK(app.database().get_book_by_path(book4.string(), r4));
+    tome::library::ReadingState s4;
+    CHECK(app.database().load_reading_state(r4.id, s4));
+    CHECK(s4.koreader_synced == 2);  // Resolved once!
+    CHECK(s4.page_idx > 0 || s4.chapter_idx > 0);
+
+    // Update KOReader file to 95% and re-scan — Tome MUST NOT overwrite resolved state!
+    {
+        std::ofstream out(book4_sdr / "metadata.md.lua");
+        out << R"(
+return {
+    ["percent_finished"] = 0.95,
+    ["summary"] = { ["status"] = "complete" },
+}
+)";
+    }
+    const std::size_t saved_ch = s4.chapter_idx;
+    const std::size_t saved_pg = s4.page_idx;
+    app.database().scan_library_dir(dir.string());
+    tome::library::ReadingState s4_after;
+    CHECK(app.database().load_reading_state(r4.id, s4_after));
+    CHECK(s4_after.koreader_synced == 2);
+    CHECK(s4_after.chapter_idx == saved_ch);
+    CHECK(s4_after.page_idx == saved_pg);
+    CHECK(!s4_after.finished);
+
+    fs::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -2003,6 +2305,8 @@ int main() {
     run_test("buttons_accel_autorotate_and_bt_feedback",
              test_buttons_accel_autorotate_and_bt_feedback);
     run_test("mtk_bluedroid_dbus_parser", test_mtk_bluedroid_dbus_parser);
+    run_test("bt_kmode_forget_and_ssh_password_only", test_bt_kmode_forget_and_ssh_password_only);
+    run_test("koreader_one_off_sync", test_koreader_one_off_sync);
 
     std::cout << "\nSummary: " << g_passed << " test groups passed, " << g_failed << " assertions failed.\n";
     return g_failed == 0 ? 0 : 1;

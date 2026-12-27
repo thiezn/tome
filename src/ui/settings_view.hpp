@@ -59,6 +59,7 @@ struct SettingsCallbacks {
     std::function<void(int deg, bool auto_rot)> on_set_rotation;
     std::function<void()> on_toggle_wifi_quick;
     std::function<void()> on_toggle_bt_quick;
+    std::function<void()> on_bt_device_connected;
     std::function<void()> on_sync_now;
     std::function<void()> on_full_refresh;
     std::function<void()> on_toggle_usbms;
@@ -163,7 +164,7 @@ private:
     void render_corner_action_picker(render::Canvas& c, const hal::Rect& body, float scale);
 
     void refresh_wifi_list();
-    void refresh_bt_list();
+    void refresh_bt_list(bool do_scan = false);
     int timeout_step_index() const;
     void set_timeout_from_step(int idx);
     void notify_changed();

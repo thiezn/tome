@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <sstream>
@@ -85,6 +86,7 @@ void App::wire_settings_callbacks() {
     cbs.on_set_rotation = [this](int deg, bool auto_rot) { set_screen_rotation(deg, auto_rot); };
     cbs.on_toggle_wifi_quick = [this]() { toggle_wifi(); };
     cbs.on_toggle_bt_quick = [this]() { toggle_bluetooth(); };
+    cbs.on_bt_device_connected = [this]() { input_.rescan_devices(); };
     cbs.on_sync_now = [this]() {
         hal::WifiGuard guard(power_wifi_);
         if (guard.active) show_toast("Sync completed");
@@ -245,9 +247,15 @@ void App::load_settings() {
     st.book_sync_auto = (db_.get_setting("book_sync_auto", "0") == "1");
 
     ssh_service_->set_port(std::stoi(db_.get_setting("ssh_port", "2222")));
-    ssh_service_->set_auth_mode(db_.get_setting("ssh_auth_mode", "key") == "password"
-                                    ? hal::SshAuthMode::PasswordAndKey
-                                    : hal::SshAuthMode::KeyOnly);
+    std::string ssh_auth = db_.get_setting("ssh_auth_mode", "key");
+    if (ssh_auth == "password_only") {
+        ssh_service_->set_auth_mode(hal::SshAuthMode::PasswordOnly);
+    } else if (ssh_auth == "password") {
+        ssh_service_->set_auth_mode(hal::SshAuthMode::PasswordAndKey);
+    } else {
+        ssh_service_->set_auth_mode(hal::SshAuthMode::KeyOnly);
+    }
+    ssh_service_->set_password(db_.get_setting("ssh_password", ""));
 
     st.net_hostname = db_.get_setting("net_hostname", st.net_hostname);
     st.net_static_ip_enabled = (db_.get_setting("net_static_ip_enabled", "0") == "1");
@@ -302,8 +310,14 @@ void App::save_settings() {
     db_.set_setting("book_sync_token", st.book_sync_token);
     db_.set_setting("book_sync_auto", st.book_sync_auto ? "1" : "0");
     db_.set_setting("ssh_port", std::to_string(ssh_service_->port()));
-    db_.set_setting("ssh_auth_mode",
-                    ssh_service_->auth_mode() == hal::SshAuthMode::PasswordAndKey ? "password" : "key");
+    std::string ssh_auth_str = "key";
+    if (ssh_service_->auth_mode() == hal::SshAuthMode::PasswordAndKey) {
+        ssh_auth_str = "password";
+    } else if (ssh_service_->auth_mode() == hal::SshAuthMode::PasswordOnly) {
+        ssh_auth_str = "password_only";
+    }
+    db_.set_setting("ssh_auth_mode", ssh_auth_str);
+    db_.set_setting("ssh_password", ssh_service_->password());
 
     db_.set_setting("net_hostname", st.net_hostname);
     db_.set_setting("net_static_ip_enabled", st.net_static_ip_enabled ? "1" : "0");
@@ -350,19 +364,25 @@ bool App::open_book(const std::string& path) {
     rec.format = doc_->metadata().format;
     rec.file_size = fsize;
     current_book_id_ = db_.upsert_book(rec);
+    db_.import_koreader_if_unopened(current_book_id_, path);
 
     chapter_idx_ = 0;
     page_idx_ = 0;
+    current_book_finished_ = false;
+    current_book_koreader_synced_ = 0;
 
     layout_cfg_.font_name = db_.get_setting("default_font_name", fonts_.default_body_font());
     if (!fonts_.has_family(layout_cfg_.font_name)) {
         layout_cfg_.font_name = fonts_.default_body_font();
     }
     library::ReadingState st;
-    if (db_.load_reading_state(current_book_id_, st)) {
+    const bool has_state = db_.load_reading_state(current_book_id_, st);
+    if (has_state) {
         chapter_idx_ = std::min(st.chapter_idx,
                                 doc_->chapter_count() > 0 ? doc_->chapter_count() - 1 : 0);
         page_idx_ = st.page_idx;
+        current_book_finished_ = st.finished;
+        current_book_koreader_synced_ = st.koreader_synced;
         layout_cfg_.body_font = static_cast<render::FontFamily>(std::clamp(st.font_family, 0, 2));
         if (!st.font_name.empty() && fonts_.has_family(st.font_name)) {
             layout_cfg_.font_name = st.font_name;
@@ -377,6 +397,57 @@ bool App::open_book(const std::string& path) {
     update_busy_indicator("Paginating...", 70);
     repaginate_current_chapter();
     rebuild_chapter_page_counts();
+
+    if (has_state && st.koreader_synced == 1) {
+        const float pct = std::clamp(st.percent_finished, 0.0f, 1.0f);
+        if (doc_->is_fixed_layout()) {
+            std::size_t total = chapter_page_count();
+            if (st.page_idx > 0 && total > 0) {
+                page_idx_ = std::min(st.page_idx, total - 1);
+            } else if (pct > 0.0f && total > 1) {
+                page_idx_ = std::min(
+                    static_cast<std::size_t>(std::lround(pct * static_cast<float>(total - 1))),
+                    total - 1);
+            }
+        } else if (pct > 0.0f && !chapter_page_counts_.empty()) {
+            std::size_t total_pages = 0;
+            for (std::size_t cnt : chapter_page_counts_) {
+                total_pages += std::max<std::size_t>(1, cnt);
+            }
+            if (total_pages > 1) {
+                std::size_t target = static_cast<std::size_t>(
+                    std::lround(pct * static_cast<float>(total_pages - 1)));
+                std::size_t accum = 0;
+                std::size_t target_ch = 0;
+                std::size_t local_pg = 0;
+                std::size_t ch_est = 1;
+                for (std::size_t c = 0; c < chapter_page_counts_.size(); ++c) {
+                    std::size_t cnt = std::max<std::size_t>(1, chapter_page_counts_[c]);
+                    if (target < accum + cnt || c + 1 == chapter_page_counts_.size()) {
+                        target_ch = c;
+                        local_pg = (target >= accum) ? std::min(target - accum, cnt - 1) : 0;
+                        ch_est = cnt;
+                        break;
+                    }
+                    accum += cnt;
+                }
+                chapter_idx_ = target_ch;
+                repaginate_current_chapter();
+                std::size_t actual_cnt = chapter_page_count();
+                if (actual_cnt > 1 && ch_est > 1) {
+                    float frac = static_cast<float>(local_pg) / static_cast<float>(ch_est - 1);
+                    page_idx_ = std::min(
+                        static_cast<std::size_t>(std::lround(frac * static_cast<float>(actual_cnt - 1))),
+                        actual_cnt - 1);
+                } else {
+                    page_idx_ = 0;
+                }
+            }
+        }
+        current_book_koreader_synced_ = 2;
+        save_current_book_state();
+    }
+
     if (page_idx_ >= chapter_page_count()) {
         page_idx_ = chapter_page_count() > 0 ? chapter_page_count() - 1 : 0;
     }
@@ -387,6 +458,14 @@ bool App::open_book(const std::string& path) {
 
 void App::save_current_book_state() {
     if (current_book_id_ <= 0) return;
+    std::size_t left = 0, read = 0, total = 0;
+    compute_page_progress(left, read, total);
+    float pct = (total > 0) ? std::clamp(static_cast<float>(read) / static_cast<float>(total),
+                                         0.0f, 1.0f)
+                            : 0.0f;
+    current_book_finished_ = (total > 0 && read >= total) ||
+                             (current_book_finished_ && pct >= 0.99f);
+
     library::ReadingState st;
     st.book_id = current_book_id_;
     st.chapter_idx = chapter_idx_;
@@ -398,6 +477,9 @@ void App::save_current_book_state() {
     st.margin_x = layout_cfg_.margin_x;
     st.justify = layout_cfg_.justify;
     st.dark_mode = display_.dark_mode();
+    st.percent_finished = current_book_finished_ ? 1.0f : pct;
+    st.finished = current_book_finished_;
+    st.koreader_synced = current_book_koreader_synced_;
     db_.save_reading_state(st);
 }
 
@@ -1517,12 +1599,23 @@ void App::render_library() {
             if (title.size() > 42) title = title.substr(0, 39) + "...";
             c.draw_text(80, static_cast<float>(y + 52), title, fonts_, render::FontFamily::Serif,
                         render::FontStyle::Regular, 35, 0x00141414u);
-            std::string badge = "[" + b.format + "]";
+            std::string badge;
+            uint32_t badge_col = 0x00666666u;
+            if (b.finished) {
+                badge = "Finished  [" + b.format + "]";
+                badge_col = 0x001D6F42u;
+            } else if (b.percent_finished >= 0.01f) {
+                int pct = static_cast<int>(std::lround(b.percent_finished * 100.0f));
+                badge = std::to_string(pct) + "%  [" + b.format + "]";
+                badge_col = 0x001B4F9Cu;
+            } else {
+                badge = "[" + b.format + "]";
+            }
             float bw = fonts_.measure_text(badge, render::FontFamily::Mono,
                                            render::FontStyle::Regular, 26);
             c.draw_text(static_cast<float>(w - 80) - bw, static_cast<float>(y + 50), badge,
                         fonts_, render::FontFamily::Mono, render::FontStyle::Regular, 26,
-                        0x00666666u);
+                        badge_col);
             c.draw_hline(80, y + 112, w - 160, 0x00CCCCCCu, 1);
             y += 128;
         }

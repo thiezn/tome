@@ -56,12 +56,61 @@ std::string KoboSshService::find_dropbear_binary() const {
         "/mnt/onboard/.adds/tome/bin/dropbear",
         "/usr/sbin/dropbear",
         "/usr/bin/dropbear",
-        "/mnt/onboard/.adds/koreader/dropbear",
     };
     for (const char* c : candidates) {
         if (is_exec_file(c)) return c;
     }
     return "";
+}
+
+bool KoboSshService::apply_password(const std::string& password) const {
+    if (password.empty()) return false;
+    const std::string line = "root:" + password + "\n";
+
+    auto run_with_stdin = [&](const std::vector<std::string>& args) -> int {
+        int pipefd[2];
+        if (pipe(pipefd) != 0) return -1;
+        pid_t pid = fork();
+        if (pid < 0) {
+            close(pipefd[0]);
+            close(pipefd[1]);
+            return -1;
+        }
+        if (pid == 0) {
+            dup2(pipefd[0], STDIN_FILENO);
+            close(pipefd[0]);
+            close(pipefd[1]);
+            std::vector<char*> argv;
+            argv.reserve(args.size() + 1);
+            for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+            argv.push_back(nullptr);
+            execvp(argv[0], argv.data());
+            _exit(127);
+        }
+        close(pipefd[0]);
+        const char* p = line.data();
+        std::size_t rem = line.size();
+        while (rem > 0) {
+            ssize_t w = write(pipefd[1], p, rem);
+            if (w <= 0) break;
+            p += w;
+            rem -= static_cast<std::size_t>(w);
+        }
+        close(pipefd[1]);
+        int status = 0;
+        if (waitpid(pid, &status, 0) < 0) return -1;
+        return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    };
+
+    int rc = run_with_stdin({"chpasswd"});
+    if (rc == 127) {
+        rc = run_with_stdin({"busybox", "chpasswd"});
+    }
+    if (rc != 0) {
+        std::fprintf(stderr, "[KoboSsh] chpasswd failed (rc=%d)\n", rc);
+        return false;
+    }
+    return true;
 }
 
 bool KoboSshService::ensure_host_key() const {
@@ -109,13 +158,33 @@ bool KoboSshService::start() {
     } else {
         args.push_back("-R");
     }
-    if (auth_mode_ == SshAuthMode::KeyOnly) {
-        args.push_back("-s");  // Disable password logins
-    }
-    struct stat auth_st{};
-    if (stat("/tmp/tome_runtime/ssh/authorized_keys", &auth_st) == 0) {
+    if (auth_mode_ == SshAuthMode::PasswordOnly) {
+        if (password_.empty() || !apply_password(password_)) {
+            std::fprintf(stderr, "[KoboSsh] PasswordOnly mode requires a valid password\n");
+            return false;
+        }
+        const char* empty_dir = "/tmp/tome_runtime/ssh_nopubkey";
+        mkdir("/tmp/tome_runtime", 0755);
+        mkdir(empty_dir, 0700);
+        chmod(empty_dir, 0700);
         args.push_back("-D");
-        args.push_back("/tmp/tome_runtime/ssh");
+        args.push_back(empty_dir);
+    } else if (auth_mode_ == SshAuthMode::PasswordAndKey) {
+        if (!password_.empty()) {
+            (void)apply_password(password_);
+        }
+        struct stat auth_st{};
+        if (stat("/tmp/tome_runtime/ssh/authorized_keys", &auth_st) == 0) {
+            args.push_back("-D");
+            args.push_back("/tmp/tome_runtime/ssh");
+        }
+    } else {
+        args.push_back("-s");  // Disable password logins
+        struct stat auth_st{};
+        if (stat("/tmp/tome_runtime/ssh/authorized_keys", &auth_st) == 0) {
+            args.push_back("-D");
+            args.push_back("/tmp/tome_runtime/ssh");
+        }
     }
     if (run_ssh_cmd(args) != 0) {
         return false;

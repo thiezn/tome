@@ -116,48 +116,61 @@ inline Bt8BitDoButton bt8bitdo_from_raw_code(uint16_t linux_code) {
     switch (linux_code) {
         case 103: /* KEY_UP */
         case 115: /* KEY_VOLUMEUP */
+        case 46:  /* KEY_C (8BitDo Micro K-mode) */
             return Bt8BitDoButton::Up;
         case 108: /* KEY_DOWN */
         case 114: /* KEY_VOLUMEDOWN */
+        case 32:  /* KEY_D (8BitDo Micro K-mode) */
             return Bt8BitDoButton::Down;
         case 105: /* KEY_LEFT */
         case 104: /* KEY_PAGEUP */
+        case 18:  /* KEY_E (8BitDo Micro K-mode) */
             return Bt8BitDoButton::Left;
         case 106: /* KEY_RIGHT */
         case 109: /* KEY_PAGEDOWN */
+        case 33:  /* KEY_F (8BitDo Micro K-mode) */
             return Bt8BitDoButton::Right;
         case 304: /* BTN_SOUTH / BTN_A */
         case 30:  /* KEY_A (K-mode) */
+        case 34:  /* KEY_G (8BitDo Micro K-mode) */
             return Bt8BitDoButton::A;
         case 305: /* BTN_EAST / BTN_B */
         case 48:  /* KEY_B (K-mode) */
+        case 36:  /* KEY_J (8BitDo Micro K-mode) */
             return Bt8BitDoButton::B;
         case 307: /* BTN_NORTH / BTN_X */
         case 45:  /* KEY_X */
-        case 32:  /* KEY_D */
+        case 35:  /* KEY_H (8BitDo Micro K-mode) */
             return Bt8BitDoButton::X;
         case 308: /* BTN_WEST / BTN_Y */
         case 21:  /* KEY_Y */
+        case 23:  /* KEY_I (8BitDo Micro K-mode) */
             return Bt8BitDoButton::Y;
         case 310: /* BTN_TL */
-        case 38:  /* KEY_L */
+        case 37:  /* KEY_K (8BitDo Micro K-mode) */
             return Bt8BitDoButton::L;
         case 312: /* BTN_TL2 */
         case 16:  /* KEY_Q */
+        case 49:  /* KEY_N (8BitDo Micro K-mode) */
+        case 15:  /* KEY_TAB */
             return Bt8BitDoButton::L2;
         case 311: /* BTN_TR */
         case 19:  /* KEY_R */
+        case 50:  /* KEY_M (8BitDo Micro K-mode) */
             return Bt8BitDoButton::R;
         case 313: /* BTN_TR2 */
-        case 18:  /* KEY_E */
+        case 24:  /* KEY_O (8BitDo Micro K-mode) */
+        case 14:  /* KEY_BACKSPACE */
             return Bt8BitDoButton::R2;
         case 314: /* BTN_SELECT */
         case 12:  /* KEY_MINUS */
+        case 38:  /* KEY_L (8BitDo Micro K-mode) */
+        case 1:   /* KEY_ESC */
             return Bt8BitDoButton::Minus;
         case 315: /* BTN_START */
         case 13:  /* KEY_EQUAL */
-        case 50:  /* KEY_M */
         case 139: /* KEY_MENU */
+        case 31:  /* KEY_S (8BitDo Micro K-mode) */
             return Bt8BitDoButton::Plus;
         case 316: /* BTN_MODE */
         case 172: /* KEY_HOMEPAGE */
@@ -192,7 +205,14 @@ inline std::vector<BtDevice> parse_mtk_bluedroid_objects(const std::string& dbus
 
     auto flush_current = [&]() {
         if (!have_dev) return;
-        if (current.name.empty()) current.name = current.mac;
+        const bool had_name = !current.name.empty();
+        if (!had_name && !current.paired && !current.connected) {
+            current = BtDevice{};
+            have_dev = false;
+            last_prop.clear();
+            return;
+        }
+        if (!had_name) current.name = current.mac;
         std::string lower = current.name;
         std::transform(lower.begin(), lower.end(), lower.begin(),
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -310,6 +330,7 @@ public:
     virtual std::vector<BtDevice> scan(int timeout_sec = 5) = 0;
     virtual bool pair_and_connect(const std::string& mac) = 0;
     virtual bool disconnect(const std::string& mac) = 0;
+    virtual bool remove_device(const std::string& mac) = 0;
     virtual std::vector<BtDevice> known_devices() const = 0;
 
     // Default Linux evdev code mapping for 8BitDo Micro (Keyboard & Gamepad modes).
@@ -320,23 +341,33 @@ public:
             case 109: /* KEY_PAGEDOWN */
             case 304: /* BTN_SOUTH / BTN_A */
             case 311: /* BTN_TR */
-            case 32:  /* KEY_D -> Wait: keep letters distinct */
-                return (linux_code == 32) ? KeyCode::BtDarkMode : KeyCode::BtNext;
+            case 33:  /* KEY_F (K-mode Right) */
+            case 34:  /* KEY_G (K-mode A) */
+            case 50:  /* KEY_M (K-mode R) */
+                return KeyCode::BtNext;
             case 105: /* KEY_LEFT */
             case 104: /* KEY_PAGEUP */
             case 305: /* BTN_EAST / BTN_B */
             case 310: /* BTN_TL */
+            case 18:  /* KEY_E (K-mode Left) */
+            case 36:  /* KEY_J (K-mode B) */
+            case 37:  /* KEY_K (K-mode L) */
                 return KeyCode::BtPrev;
             case 103: /* KEY_UP */
             case 115: /* KEY_VOLUMEUP */
+            case 46:  /* KEY_C (K-mode Up) */
                 return KeyCode::BtBrightUp;
             case 108: /* KEY_DOWN */
             case 114: /* KEY_VOLUMEDOWN */
+            case 32:  /* KEY_D (K-mode Down) */
                 return KeyCode::BtBrightDown;
-            case 50:  /* KEY_M */
+            case 35:  /* KEY_H (K-mode X) */
+                return KeyCode::BtDarkMode;
             case 139: /* KEY_MENU */
             case 315: /* BTN_START */
             case 314: /* BTN_SELECT */
+            case 38:  /* KEY_L (K-mode Minus) */
+            case 31:  /* KEY_S (K-mode Plus) */
                 return KeyCode::BtMenu;
             default:
                 return KeyCode::Unknown;

@@ -141,10 +141,10 @@ void SettingsView::refresh_wifi_list() {
     }
 }
 
-void SettingsView::refresh_bt_list() {
+void SettingsView::refresh_bt_list(bool do_scan) {
     bt_devices_ = bluetooth_.known_devices();
-    if (bluetooth_.is_powered()) {
-        auto scanned = bluetooth_.scan(2);
+    if (do_scan && bluetooth_.is_powered()) {
+        auto scanned = bluetooth_.scan(6);
         for (const auto& s : scanned) {
             bool found = false;
             for (auto& d : bt_devices_) {
@@ -156,6 +156,13 @@ void SettingsView::refresh_bt_list() {
             if (!found) bt_devices_.push_back(s);
         }
     }
+    std::sort(bt_devices_.begin(), bt_devices_.end(),
+              [](const hal::BtDevice& a, const hal::BtDevice& b) {
+                  if (a.connected != b.connected) return a.connected;
+                  if (a.paired != b.paired) return a.paired;
+                  if (a.is_8bitdo != b.is_8bitdo) return a.is_8bitdo;
+                  return a.name < b.name;
+              });
 }
 
 int SettingsView::timeout_step_index() const {
@@ -807,8 +814,8 @@ void SettingsView::render_bluetooth_submenu(render::Canvas& c, const hal::Rect& 
     draw_button(c, fonts_, pal_, hits_, {body.x + pad_x + half_w + gap, y, half_w, ctrl_h},
                 "Scan Devices", bt_on ? ButtonStyle::Outline : ButtonStyle::Disabled,
                 scaled_px(scale, 24), [this]() {
-                    if (cbs_.on_busy_begin) cbs_.on_busy_begin("Scanning Bluetooth...");
-                    refresh_bt_list();
+                    if (cbs_.on_busy_begin) cbs_.on_busy_begin("Scanning Bluetooth (6s)...");
+                    refresh_bt_list(true);
                     if (cbs_.on_busy_end) cbs_.on_busy_end();
                     toast("Bluetooth scanned");
                 }, "bt_scan");
@@ -862,8 +869,11 @@ void SettingsView::render_bluetooth_submenu(render::Canvas& c, const hal::Rect& 
 
     int start = page * per_page;
     int end = std::min(static_cast<int>(bt_devices_.size()), start + per_page);
+    int forget_w = scaled_px(scale, 150);
     for (int i = start; i < end; ++i) {
         const auto& d = bt_devices_[static_cast<std::size_t>(i)];
+        bool can_forget = (d.paired || d.connected);
+        int row_w = can_forget ? (inner_w - forget_w - gap) : inner_w;
         MenuCardSpec spec;
         spec.title = d.name;
         spec.subtitle = d.mac + (d.is_8bitdo ? "  (Page-turner / Gamepad)" : "");
@@ -871,7 +881,7 @@ void SettingsView::render_bluetooth_submenu(render::Canvas& c, const hal::Rect& 
         spec.badge_color = d.connected ? pal_.success : (d.paired ? pal_.accent : pal_.muted);
         spec.show_chevron = false;
         spec.tag = "bt_dev_" + std::to_string(i);
-        draw_menu_card(c, fonts_, pal_, hits_, {body.x + pad_x, y, inner_w, card_h}, spec, scale,
+        draw_menu_card(c, fonts_, pal_, hits_, {body.x + pad_x, y, row_w, card_h}, spec, scale,
                        [this, d, bt_on]() {
                            if (!bt_on) {
                                toast("Turn on Bluetooth first");
@@ -885,12 +895,30 @@ void SettingsView::render_bluetooth_submenu(render::Canvas& c, const hal::Rect& 
                                toast("Disconnected " + d.name);
                            } else {
                                if (cbs_.on_busy_begin) cbs_.on_busy_begin("Pairing device...");
-                               bluetooth_.pair_and_connect(d.mac);
+                               bool ok = bluetooth_.pair_and_connect(d.mac);
+                               if (ok && cbs_.on_bt_device_connected) cbs_.on_bt_device_connected();
                                refresh_bt_list();
                                if (cbs_.on_busy_end) cbs_.on_busy_end();
-                               toast("Connected " + d.name);
+                               toast(ok ? ("Connected " + d.name) : "Connect failed");
                            }
                        });
+        if (can_forget) {
+            draw_button(c, fonts_, pal_, hits_,
+                        {body.x + pad_x + row_w + gap, y, forget_w, card_h},
+                        "Forget", ButtonStyle::Danger, scaled_px(scale, 23),
+                        [this, d, bt_on]() {
+                            if (!bt_on) {
+                                toast("Turn on Bluetooth first");
+                                return;
+                            }
+                            if (cbs_.on_busy_begin) cbs_.on_busy_begin("Forgetting device...");
+                            bool ok = bluetooth_.remove_device(d.mac);
+                            bt_devices_ = bluetooth_.known_devices();
+                            if (cbs_.on_busy_end) cbs_.on_busy_end();
+                            toast(ok ? ("Forgot " + d.name) : "Forget failed");
+                        },
+                        "bt_forget_" + std::to_string(i));
+        }
         y += card_h + gap;
     }
 
@@ -1117,24 +1145,28 @@ void SettingsView::render_ssh_submenu(render::Canvas& c, const hal::Rect& body, 
     const int pag_h = scaled_px(scale, 94);
     const int pad_x = scaled_px(scale, 36);
     const int inner_w = body.w - pad_x * 2;
-    const int ctrl_h = scaled_px(scale, 76);
-    const int gap = scaled_px(scale, 18);
-    int y = body.y + scaled_px(scale, 24);
+    const int ctrl_h = scaled_px(scale, 68);
+    const int gap = scaled_px(scale, 14);
+    int y = body.y + scaled_px(scale, 18);
     bool running = ssh_service_.is_running();
 
     // Server toggle (automatically keeps Wi-Fi awake while running)
     draw_toggle_pill(c, fonts_, pal_, hits_, {body.x + pad_x, y, inner_w, ctrl_h},
                      running ? "SSH Daemon: RUNNING" : "SSH Daemon: OFF",
-                     running, scaled_px(scale, 26), [this, running]() {
-                         if (cbs_.on_busy_begin) {
-                             cbs_.on_busy_begin(running ? "Stopping SSH..." : "Starting SSH...");
-                         }
+                     running, scaled_px(scale, 25), [this, running]() {
                          if (running) {
+                             if (cbs_.on_busy_begin) cbs_.on_busy_begin("Stopping SSH...");
                              ssh_service_.stop();
                              power_wifi_.release_wifi();
                              if (cbs_.on_busy_end) cbs_.on_busy_end();
                              toast("SSH stopped");
                          } else {
+                             if (ssh_service_.auth_mode() == hal::SshAuthMode::PasswordOnly &&
+                                 ssh_service_.password().empty()) {
+                                 toast("Set an SSH password first");
+                                 return;
+                             }
+                             if (cbs_.on_busy_begin) cbs_.on_busy_begin("Starting SSH...");
                              power_wifi_.acquire_wifi();
                              bool ok = ssh_service_.start();
                              if (!ok) power_wifi_.release_wifi();
@@ -1150,55 +1182,112 @@ void SettingsView::render_ssh_submenu(render::Canvas& c, const hal::Rect& body, 
     y += ctrl_h + gap;
 
     // Status & endpoint info box
-    int box_h = scaled_px(scale, 146);
+    int box_h = scaled_px(scale, 132);
     hal::Rect info_box{body.x + pad_x, y, inner_w, box_h};
     c.fill_rect(info_box, pal_.surface);
     c.draw_rect(info_box, running ? pal_.success : pal_.border, 2);
     std::string ip = ssh_service_.local_ip();
     if (ip.empty()) ip = power_wifi_.ip_address();
     if (ip.empty()) ip = "<no-ip>";
-    c.draw_text(static_cast<float>(info_box.x + 22), static_cast<float>(info_box.y + scaled_px(scale, 46)),
+    c.draw_text(static_cast<float>(info_box.x + 22), static_cast<float>(info_box.y + scaled_px(scale, 42)),
                 "Status: " + ssh_service_.status_detail(),
                 fonts_, render::FontFamily::Sans, render::FontStyle::Regular,
-                scaled_px(scale, 26), running ? pal_.success : pal_.muted);
-    c.draw_text(static_cast<float>(info_box.x + 22), static_cast<float>(info_box.y + scaled_px(scale, 88)),
+                scaled_px(scale, 25), running ? pal_.success : pal_.muted);
+    c.draw_text(static_cast<float>(info_box.x + 22), static_cast<float>(info_box.y + scaled_px(scale, 80)),
                 "Connect: ssh root@" + ip + " -p " + std::to_string(ssh_service_.port()),
                 fonts_, render::FontFamily::Mono, render::FontStyle::Regular,
-                scaled_px(scale, 24), pal_.ink);
-    c.draw_text(static_cast<float>(info_box.x + 22), static_cast<float>(info_box.y + scaled_px(scale, 126)),
+                scaled_px(scale, 23), pal_.ink);
+    c.draw_text(static_cast<float>(info_box.x + 22), static_cast<float>(info_box.y + scaled_px(scale, 114)),
                 "Authorized keys: " + std::to_string(ssh_service_.authorized_keys_count()),
                 fonts_, render::FontFamily::Sans, render::FontStyle::Regular,
-                scaled_px(scale, 22), pal_.muted);
+                scaled_px(scale, 21), pal_.muted);
     y += box_h + gap;
 
     // Auth Mode toggle
-    c.draw_text(static_cast<float>(body.x + pad_x), static_cast<float>(y + scaled_px(scale, 26)),
+    c.draw_text(static_cast<float>(body.x + pad_x), static_cast<float>(y + scaled_px(scale, 24)),
                 "Authentication Mode", fonts_, render::FontFamily::Sans,
-                render::FontStyle::Regular, scaled_px(scale, 26), pal_.ink);
-    y += scaled_px(scale, 38);
-    int auth_idx = (ssh_service_.auth_mode() == hal::SshAuthMode::KeyOnly) ? 0 : 1;
+                render::FontStyle::Regular, scaled_px(scale, 25), pal_.ink);
+    y += scaled_px(scale, 34);
+    int auth_idx = 0;
+    if (ssh_service_.auth_mode() == hal::SshAuthMode::PasswordAndKey) auth_idx = 1;
+    else if (ssh_service_.auth_mode() == hal::SshAuthMode::PasswordOnly) auth_idx = 2;
     draw_segmented_control(
         c, fonts_, pal_, hits_, {body.x + pad_x, y, inner_w, ctrl_h},
-        {"Key Only", "Password + Key"}, auth_idx, scaled_px(scale, 25),
+        {"Key Only", "Password + Key", "Password Only"}, auth_idx, scaled_px(scale, 23),
         [this](int idx) {
-            ssh_service_.set_auth_mode(idx == 0 ? hal::SshAuthMode::KeyOnly
-                                                : hal::SshAuthMode::PasswordAndKey);
+            hal::SshAuthMode next = hal::SshAuthMode::KeyOnly;
+            if (idx == 1) next = hal::SshAuthMode::PasswordAndKey;
+            else if (idx == 2) next = hal::SshAuthMode::PasswordOnly;
+            ssh_service_.set_auth_mode(next);
             notify_changed();
+            if (ssh_service_.is_running()) {
+                ssh_service_.stop();
+                if (next == hal::SshAuthMode::PasswordOnly && ssh_service_.password().empty()) {
+                    power_wifi_.release_wifi();
+                    toast("Set an SSH password first");
+                } else if (!ssh_service_.start()) {
+                    power_wifi_.release_wifi();
+                    toast("SSH restart failed");
+                }
+            }
         }, "ssh_auth");
     y += ctrl_h + gap;
 
+    // SSH Password config card
+    int pwd_h = scaled_px(scale, 94);
+    bool has_pwd = !ssh_service_.password().empty();
+    MenuCardSpec pwd_spec;
+    pwd_spec.title = "SSH Password";
+    pwd_spec.subtitle = has_pwd ? "Configured (tap to change)" : "Not set (tap to configure)";
+    pwd_spec.badge_text = has_pwd ? "Set" : "Empty";
+    pwd_spec.badge_color = has_pwd ? pal_.success : pal_.muted;
+    pwd_spec.show_chevron = true;
+    pwd_spec.tag = "ssh_password";
+    draw_menu_card(c, fonts_, pal_, hits_, {body.x + pad_x, y, inner_w, pwd_h}, pwd_spec, scale,
+                   [this]() {
+                       keyboard_.show(
+                           "SSH Password", ssh_service_.password(), true,
+                           [this](const std::string& val) {
+                               ssh_service_.set_password(val);
+                               notify_changed();
+                               if (ssh_service_.is_running()) {
+                                   ssh_service_.stop();
+                                   if (ssh_service_.auth_mode() == hal::SshAuthMode::PasswordOnly &&
+                                       val.empty()) {
+                                       power_wifi_.release_wifi();
+                                       toast("Set an SSH password first");
+                                   } else if (!ssh_service_.start()) {
+                                       power_wifi_.release_wifi();
+                                       toast("SSH restart failed");
+                                   } else {
+                                       toast("SSH password updated");
+                                   }
+                               } else {
+                                   toast(val.empty() ? "SSH password cleared" : "SSH password saved");
+                               }
+                           });
+                   });
+    y += pwd_h + gap;
+
     // Port selector
-    c.draw_text(static_cast<float>(body.x + pad_x), static_cast<float>(y + scaled_px(scale, 26)),
+    c.draw_text(static_cast<float>(body.x + pad_x), static_cast<float>(y + scaled_px(scale, 24)),
                 "SSH Port", fonts_, render::FontFamily::Sans,
-                render::FontStyle::Regular, scaled_px(scale, 26), pal_.ink);
-    y += scaled_px(scale, 38);
+                render::FontStyle::Regular, scaled_px(scale, 25), pal_.ink);
+    y += scaled_px(scale, 34);
     int port_idx = (ssh_service_.port() == 22) ? 1 : 0;
     draw_segmented_control(
         c, fonts_, pal_, hits_, {body.x + pad_x, y, inner_w, ctrl_h},
-        {"Port 2222 (Recommended)", "Port 22"}, port_idx, scaled_px(scale, 25),
+        {"Port 2222 (Recommended)", "Port 22"}, port_idx, scaled_px(scale, 24),
         [this](int idx) {
             ssh_service_.set_port(idx == 1 ? 22 : 2222);
             notify_changed();
+            if (ssh_service_.is_running()) {
+                ssh_service_.stop();
+                if (!ssh_service_.start()) {
+                    power_wifi_.release_wifi();
+                    toast("SSH restart failed");
+                }
+            }
         }, "ssh_port");
 
     draw_pagination_bar(c, fonts_, pal_, hits_, {body.x, body.y + body.h - pag_h, body.w, pag_h},

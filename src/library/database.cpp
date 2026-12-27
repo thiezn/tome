@@ -1,4 +1,5 @@
 #include "library/database.hpp"
+#include "library/koreader_sync.hpp"
 
 #include "doc/document.hpp"
 
@@ -131,6 +132,9 @@ bool Database::init_schema() {
             justify INTEGER NOT NULL DEFAULT 1,
             dark_mode INTEGER NOT NULL DEFAULT 0,
             last_read_at INTEGER NOT NULL,
+            percent_finished REAL NOT NULL DEFAULT 0.0,
+            finished INTEGER NOT NULL DEFAULT 0,
+            koreader_synced INTEGER NOT NULL DEFAULT 0,
             FOREIGN KEY(book_id) REFERENCES books(id) ON DELETE CASCADE
         );
 
@@ -178,6 +182,9 @@ bool Database::init_schema() {
     // Safe migrations for existing databases.
     exec("ALTER TABLE books ADD COLUMN category TEXT NOT NULL DEFAULT '';");
     exec("ALTER TABLE reading_state ADD COLUMN font_name TEXT NOT NULL DEFAULT '';");
+    exec("ALTER TABLE reading_state ADD COLUMN percent_finished REAL NOT NULL DEFAULT 0.0;");
+    exec("ALTER TABLE reading_state ADD COLUMN finished INTEGER NOT NULL DEFAULT 0;");
+    exec("ALTER TABLE reading_state ADD COLUMN koreader_synced INTEGER NOT NULL DEFAULT 0;");
     return ok;
 }
 
@@ -259,7 +266,9 @@ std::vector<BookRecord> Database::list_books() const {
     if (!db_) return out;
     auto* db = static_cast<sqlite3*>(db_);
     const char* sql =
-        "SELECT b.id, b.path, b.content_hash, b.title, b.author, b.format, b.category, b.file_size, b.mtime, b.added_at "
+        "SELECT b.id, b.path, b.content_hash, b.title, b.author, b.format, b.category, "
+        "b.file_size, b.mtime, b.added_at, "
+        "COALESCE(r.percent_finished, 0.0), COALESCE(r.finished, 0) "
         "FROM books b LEFT JOIN reading_state r ON b.id = r.book_id "
         "ORDER BY COALESCE(r.last_read_at, 0) DESC, b.title ASC;";
     sqlite3_stmt* st = nullptr;
@@ -276,6 +285,8 @@ std::vector<BookRecord> Database::list_books() const {
         rec.file_size = sqlite3_column_int64(st, 7);
         rec.mtime = sqlite3_column_int64(st, 8);
         rec.added_at = sqlite3_column_int64(st, 9);
+        rec.percent_finished = static_cast<float>(sqlite3_column_double(st, 10));
+        rec.finished = sqlite3_column_int(st, 11) != 0;
         out.push_back(std::move(rec));
     }
     sqlite3_finalize(st);
@@ -306,7 +317,9 @@ std::vector<BookRecord> Database::list_books_in_category(const std::string& cate
     if (!db_) return out;
     auto* db = static_cast<sqlite3*>(db_);
     const char* sql =
-        "SELECT b.id, b.path, b.content_hash, b.title, b.author, b.format, b.category, b.file_size, b.mtime, b.added_at "
+        "SELECT b.id, b.path, b.content_hash, b.title, b.author, b.format, b.category, "
+        "b.file_size, b.mtime, b.added_at, "
+        "COALESCE(r.percent_finished, 0.0), COALESCE(r.finished, 0) "
         "FROM books b LEFT JOIN reading_state r ON b.id = r.book_id "
         "WHERE (CASE WHEN b.category = '' THEN 'Uncategorized' ELSE b.category END) = ? "
         "ORDER BY COALESCE(r.last_read_at, 0) DESC, LOWER(b.title) ASC;";
@@ -325,6 +338,8 @@ std::vector<BookRecord> Database::list_books_in_category(const std::string& cate
         rec.file_size = sqlite3_column_int64(st, 7);
         rec.mtime = sqlite3_column_int64(st, 8);
         rec.added_at = sqlite3_column_int64(st, 9);
+        rec.percent_finished = static_cast<float>(sqlite3_column_double(st, 10));
+        rec.finished = sqlite3_column_int(st, 11) != 0;
         out.push_back(std::move(rec));
     }
     sqlite3_finalize(st);
@@ -381,11 +396,16 @@ int Database::scan_library_dir(const std::string& root_dir) {
         BookRecord existing;
         if (get_book_by_path(path, existing) && existing.file_size == fsize &&
             existing.mtime == mtime && existing.category == rec.category) {
+            import_koreader_if_unopened(existing.id, path);
             ++discovered;
             continue;
         }
 
-        if (upsert_book(rec) > 0) ++discovered;
+        int64_t bid = upsert_book(rec);
+        if (bid > 0) {
+            import_koreader_if_unopened(bid, path);
+            ++discovered;
+        }
     }
 
     return discovered;
@@ -397,8 +417,9 @@ bool Database::save_reading_state(const ReadingState& s) {
     const char* sql = R"SQL(
         INSERT INTO reading_state(
             book_id, chapter_idx, page_idx, font_family, font_name, font_size_pt,
-            line_height, margin_x, justify, dark_mode, last_read_at
-        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            line_height, margin_x, justify, dark_mode, last_read_at,
+            percent_finished, finished, koreader_synced
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(book_id) DO UPDATE SET
             chapter_idx=excluded.chapter_idx,
             page_idx=excluded.page_idx,
@@ -409,7 +430,10 @@ bool Database::save_reading_state(const ReadingState& s) {
             margin_x=excluded.margin_x,
             justify=excluded.justify,
             dark_mode=excluded.dark_mode,
-            last_read_at=excluded.last_read_at;
+            last_read_at=excluded.last_read_at,
+            percent_finished=excluded.percent_finished,
+            finished=excluded.finished,
+            koreader_synced=excluded.koreader_synced;
     )SQL";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
@@ -426,6 +450,9 @@ bool Database::save_reading_state(const ReadingState& s) {
     sqlite3_bind_int(st, 9, s.justify ? 1 : 0);
     sqlite3_bind_int(st, 10, s.dark_mode ? 1 : 0);
     sqlite3_bind_int64(st, 11, ts);
+    sqlite3_bind_double(st, 12, std::clamp(s.percent_finished, 0.0f, 1.0f));
+    sqlite3_bind_int(st, 13, s.finished ? 1 : 0);
+    sqlite3_bind_int(st, 14, s.koreader_synced);
 
     int rc = sqlite3_step(st);
     sqlite3_finalize(st);
@@ -437,7 +464,8 @@ bool Database::load_reading_state(int64_t book_id, ReadingState& out) const {
     auto* db = static_cast<sqlite3*>(db_);
     const char* sql =
         "SELECT book_id, chapter_idx, page_idx, font_family, font_name, font_size_pt, "
-        "line_height, margin_x, justify, dark_mode, last_read_at "
+        "line_height, margin_x, justify, dark_mode, last_read_at, "
+        "COALESCE(percent_finished, 0.0), COALESCE(finished, 0), COALESCE(koreader_synced, 0) "
         "FROM reading_state WHERE book_id = ?;";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
@@ -456,10 +484,32 @@ bool Database::load_reading_state(int64_t book_id, ReadingState& out) const {
         out.justify = sqlite3_column_int(st, 8) != 0;
         out.dark_mode = sqlite3_column_int(st, 9) != 0;
         out.last_read_at = sqlite3_column_int64(st, 10);
+        out.percent_finished = static_cast<float>(sqlite3_column_double(st, 11));
+        out.finished = sqlite3_column_int(st, 12) != 0;
+        out.koreader_synced = sqlite3_column_int(st, 13);
         found = true;
     }
     sqlite3_finalize(st);
     return found;
+}
+
+bool Database::import_koreader_if_unopened(int64_t book_id, const std::string& book_path) {
+    if (!db_ || book_id <= 0) return false;
+    ReadingState existing;
+    if (load_reading_state(book_id, existing)) return false;
+
+    KoreaderMetadata km = load_koreader_metadata(book_path);
+    if (!km.found) return false;
+
+    ReadingState st;
+    st.book_id = book_id;
+    st.chapter_idx = 0;
+    st.page_idx = (km.last_page > 0) ? static_cast<std::size_t>(km.last_page - 1) : 0;
+    st.percent_finished = km.finished ? 1.0f : km.percent_finished;
+    st.finished = km.finished;
+    st.koreader_synced = 1;
+    st.last_read_at = km.mtime > 0 ? km.mtime : now_epoch();
+    return save_reading_state(st);
 }
 
 bool Database::save_pagination_cache(int64_t book_id, std::size_t chapter_idx,

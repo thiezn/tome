@@ -100,7 +100,7 @@ bool KoboInput::init() {
 
     inotify_fd_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (inotify_fd_ >= 0) {
-        inotify_add_watch(inotify_fd_, "/dev/input", IN_CREATE | IN_DELETE);
+        inotify_add_watch(inotify_fd_, "/dev/input", IN_CREATE | IN_DELETE | IN_ATTRIB);
         epoll_event ev{};
         ev.events = EPOLLIN;
         ev.data.fd = inotify_fd_;
@@ -127,9 +127,16 @@ void KoboInput::open_device(const std::string& path) {
     dev.path = path;
     dev.name = name_buf;
     std::string lname = to_lower(dev.name);
-    dev.is_bt_hid = (lname.find("8bitdo") != std::string::npos ||
-                     lname.find("bluetooth") != std::string::npos ||
-                     lname.find("gamepad") != std::string::npos);
+    struct input_id id{};
+    if (ioctl(fd, EVIOCGID, &id) == 0 && id.bustype == BUS_BLUETOOTH) {
+        dev.is_bt_hid = true;
+    }
+    if (!dev.is_bt_hid) {
+        dev.is_bt_hid = (lname.find("8bitdo") != std::string::npos ||
+                         lname.find("bluetooth") != std::string::npos ||
+                         lname.find("gamepad") != std::string::npos ||
+                         lname.find("keyboard") != std::string::npos);
+    }
     if (!dev.is_bt_hid) {
         auto slash = path.rfind('/');
         std::string ev_name = (slash != std::string::npos) ? path.substr(slash + 1) : path;
@@ -138,7 +145,8 @@ void KoboInput::open_device(const std::string& path) {
         ssize_t link_len = readlink(sys_path.c_str(), link_buf, sizeof(link_buf) - 1);
         if (link_len > 0) {
             link_buf[link_len] = '\0';
-            if (std::strstr(link_buf, "uhid") != nullptr) {
+            if (std::strstr(link_buf, "uhid") != nullptr ||
+                std::strstr(link_buf, "bluetooth") != nullptr) {
                 dev.is_bt_hid = true;
             }
         }
@@ -317,6 +325,28 @@ bool KoboInput::poll_event(InputEvent& out, int timeout_ms) {
             uint64_t ts_ms = static_cast<uint64_t>(ie.time.tv_sec) * 1000ULL +
                              static_cast<uint64_t>(ie.time.tv_usec) / 1000ULL;
 
+            if (ie.type == EV_ABS && it->is_bt_hid && !it->is_touch && !it->is_stylus) {
+                uint16_t mapped_code = 0;
+                if (ie.code == ABS_HAT0X) {
+                    if (ie.value < 0) mapped_code = 105;       // KEY_LEFT
+                    else if (ie.value > 0) mapped_code = 106;  // KEY_RIGHT
+                } else if (ie.code == ABS_HAT0Y) {
+                    if (ie.value < 0) mapped_code = 103;       // KEY_UP
+                    else if (ie.value > 0) mapped_code = 108;  // KEY_DOWN
+                }
+                if (mapped_code != 0) {
+                    std::fprintf(stderr, "[KoboInput] BT HID hat dev='%s' axis=%u val=%d -> code=%u\n",
+                                 it->name.c_str(), static_cast<unsigned int>(ie.code),
+                                 ie.value, static_cast<unsigned int>(mapped_code));
+                    InputEvent kev{};
+                    kev.type = InputEventType::BluetoothHidKey;
+                    kev.raw_code = mapped_code;
+                    kev.key = BluetoothHAL::map_8bitdo_keycode(mapped_code);
+                    kev.timestamp_ms = ts_ms;
+                    pending_events_.push_back(kev);
+                }
+                continue;
+            }
             if (ie.type == EV_ABS && (it->is_touch || it->is_stylus)) {
                 if (ie.code == ABS_MT_SLOT) {
                     it->current_slot = ie.value;
@@ -421,6 +451,10 @@ bool KoboInput::poll_event(InputEvent& out, int timeout_ms) {
                     kev.raw_code = ie.code;
                     kev.timestamp_ms = ts_ms;
                     if (it->is_bt_hid) {
+                        if (ie.value == 1) {
+                            std::fprintf(stderr, "[KoboInput] BT HID key dev='%s' code=%u\n",
+                                         it->name.c_str(), static_cast<unsigned int>(ie.code));
+                        }
                         kev.type = (ie.value == 1) ? InputEventType::BluetoothHidKey
                                                    : InputEventType::KeyRelease;
                         kev.key = BluetoothHAL::map_8bitdo_keycode(ie.code);

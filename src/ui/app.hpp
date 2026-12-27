@@ -178,6 +178,8 @@ private:
     int64_t current_book_id_ = 0;
     std::size_t chapter_idx_ = 0;
     std::size_t page_idx_ = 0;
+    bool current_book_finished_ = false;
+    int current_book_koreader_synced_ = 0;
     layout::LayoutConfig layout_cfg_{};
     layout::ChapterLayout chapter_layout_{};
     std::vector<std::size_t> chapter_page_counts_;

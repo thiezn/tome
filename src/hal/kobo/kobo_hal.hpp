@@ -246,6 +246,7 @@ public:
     std::vector<BtDevice> scan(int timeout_sec = 5) override;
     bool pair_and_connect(const std::string& mac) override;
     bool disconnect(const std::string& mac) override;
+    bool remove_device(const std::string& mac) override;
     std::vector<BtDevice> known_devices() const override;
 
 private:
@@ -265,6 +266,9 @@ public:
     SshAuthMode auth_mode() const override { return auth_mode_; }
     void set_auth_mode(SshAuthMode mode) override { auth_mode_ = mode; }
 
+    std::string password() const override { return password_; }
+    void set_password(const std::string& password) override { password_ = password; }
+
     std::string local_ip() const override;
     int authorized_keys_count() const override;
     std::string status_detail() const override;
@@ -272,9 +276,11 @@ public:
 private:
     std::string find_dropbear_binary() const;
     bool ensure_host_key() const;
+    bool apply_password(const std::string& password) const;
 
     int port_ = 2222;
     SshAuthMode auth_mode_ = SshAuthMode::KeyOnly;
+    std::string password_;
     int daemon_pid_ = -1;
 };
 
