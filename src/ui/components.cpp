@@ -449,6 +449,8 @@ void draw_keyboard_modal(render::Canvas& c, render::FontManager& fonts, const Pa
     // Clear modal backdrop with crisp frame
     c.fill_rect(bounds, pal.paper);
     c.draw_rect(bounds, pal.border, 3);
+    // Block taps falling through modal onto underlying UI; keys registered below take precedence.
+    hits.add(bounds, []() {}, "kb_guard");
 
     int pad = scaled_px(scale, 28);
     int inner_w = bounds.w - pad * 2;
@@ -564,9 +566,6 @@ void draw_keyboard_modal(render::Canvas& c, render::FontManager& fonts, const Pa
                     kb.close();
                     if (cb) cb(val);
                 }, "kb_save");
-
-    // Block taps falling through modal onto underlying UI
-    hits.add({bounds.x, bounds.y, 1, 1}, []() {}, "kb_guard");
 }
 
 }  // namespace tome::ui

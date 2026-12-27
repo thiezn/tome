@@ -939,11 +939,12 @@ void SettingsView::render_8bitdo_submenu(render::Canvas& c, const hal::Rect& bod
     // Left: D-Pad cross
     int d_cx = shell.x + shell.w * 21 / 100;
     int d_cy = shell.y + shell.h / 2;
-    int d_sz = std::max(28, std::min(shell.w / 11, shell.h / 4));
-    draw_ctrl_btn(hal::Bt8BitDoButton::Up, {d_cx - d_sz / 2, d_cy - d_sz * 3 / 2, d_sz, d_sz}, "U");
-    draw_ctrl_btn(hal::Bt8BitDoButton::Down, {d_cx - d_sz / 2, d_cy + d_sz / 2, d_sz, d_sz}, "D");
-    draw_ctrl_btn(hal::Bt8BitDoButton::Left, {d_cx - d_sz * 3 / 2, d_cy - d_sz / 2, d_sz, d_sz}, "L");
-    draw_ctrl_btn(hal::Bt8BitDoButton::Right, {d_cx + d_sz / 2, d_cy - d_sz / 2, d_sz, d_sz}, "R");
+    int d_sz = std::max(28, std::min(shell.w / 11, shell.h / 4)) & ~1;
+    int d_gap = 2;
+    draw_ctrl_btn(hal::Bt8BitDoButton::Up, {d_cx - d_sz / 2, d_cy - d_sz * 3 / 2 - d_gap, d_sz, d_sz}, "U");
+    draw_ctrl_btn(hal::Bt8BitDoButton::Down, {d_cx - d_sz / 2, d_cy + d_sz / 2 + d_gap, d_sz, d_sz}, "D");
+    draw_ctrl_btn(hal::Bt8BitDoButton::Left, {d_cx - d_sz * 3 / 2 - d_gap, d_cy - d_sz / 2, d_sz, d_sz}, "L");
+    draw_ctrl_btn(hal::Bt8BitDoButton::Right, {d_cx + d_sz / 2 + d_gap, d_cy - d_sz / 2, d_sz, d_sz}, "R");
 
     // Center: -, +, Star, Home
     int c_cx = shell.x + shell.w / 2;
@@ -957,11 +958,12 @@ void SettingsView::render_8bitdo_submenu(render::Canvas& c, const hal::Rect& bod
     // Right: X/Y/A/B diamond
     int f_cx = shell.x + shell.w * 79 / 100;
     int f_cy = shell.y + shell.h / 2;
-    int f_sz = std::max(30, std::min(shell.w / 11, shell.h / 4));
-    draw_ctrl_btn(hal::Bt8BitDoButton::X, {f_cx - f_sz / 2, f_cy - f_sz * 3 / 2, f_sz, f_sz}, "X", true);
-    draw_ctrl_btn(hal::Bt8BitDoButton::B, {f_cx - f_sz / 2, f_cy + f_sz / 2, f_sz, f_sz}, "B", true);
-    draw_ctrl_btn(hal::Bt8BitDoButton::Y, {f_cx - f_sz * 3 / 2, f_cy - f_sz / 2, f_sz, f_sz}, "Y", true);
-    draw_ctrl_btn(hal::Bt8BitDoButton::A, {f_cx + f_sz / 2, f_cy - f_sz / 2, f_sz, f_sz}, "A", true);
+    int f_sz = std::max(30, std::min(shell.w / 11, shell.h / 4)) & ~1;
+    int f_gap = 2;
+    draw_ctrl_btn(hal::Bt8BitDoButton::X, {f_cx - f_sz / 2, f_cy - f_sz * 3 / 2 - f_gap, f_sz, f_sz}, "X", true);
+    draw_ctrl_btn(hal::Bt8BitDoButton::B, {f_cx - f_sz / 2, f_cy + f_sz / 2 + f_gap, f_sz, f_sz}, "B", true);
+    draw_ctrl_btn(hal::Bt8BitDoButton::Y, {f_cx - f_sz * 3 / 2 - f_gap, f_cy - f_sz / 2, f_sz, f_sz}, "Y", true);
+    draw_ctrl_btn(hal::Bt8BitDoButton::A, {f_cx + f_sz / 2 + f_gap, f_cy - f_sz / 2, f_sz, f_sz}, "A", true);
 
     y = body_y + body_h + scaled_px(scale, 24);
 

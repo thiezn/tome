@@ -80,6 +80,7 @@ public:
     render::FontManager& fonts() { return fonts_; }
     library::Database& database() { return db_; }
     SettingsView& settings_view() { return *settings_view_; }
+    const HitRegistry& toc_hits() const { return toc_hits_; }
     hal::SshServiceHAL& ssh_service() { return *ssh_service_; }
 
     void set_font_size(float pt);
@@ -151,6 +152,12 @@ private:
     AppView return_view_ = AppView::Library;
     AppView last_rendered_view_ = AppView::Usbms;  // sentinel so first render forces FullCleanup
     std::string last_rendered_category_ = "__INIT__";
+    SettingsRoute last_settings_route_ = SettingsRoute::Display;
+    int last_settings_page_ = -1;
+    bool last_settings_keyboard_open_ = false;
+    bool last_settings_overlay_ = false;
+    int last_toc_page_ = -1;
+    std::size_t last_library_page_ = 0;
     std::size_t library_page_ = 0;
     int toc_page_ = 0;
     std::string current_category_;  // empty = folder list, "__ALL__" = all books, else folder name

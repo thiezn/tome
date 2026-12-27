@@ -38,7 +38,8 @@ std::string clean_family_name(const std::string& prefix) {
             unsigned char next = (i + 1 < prefix.size()) ? static_cast<unsigned char>(prefix[i + 1]) : 0;
             bool lower_to_upper = std::islower(prev) && std::isupper(cur);
             bool acronym_to_word = std::isupper(prev) && std::isupper(cur) && next != 0 && std::islower(next);
-            if (lower_to_upper || acronym_to_word) {
+            bool preserve_brand = (out == "Jet" && prefix.compare(i, 6, "Brains") == 0);
+            if ((lower_to_upper || acronym_to_word) && !preserve_brand) {
                 out.push_back(' ');
             }
         }

@@ -1344,6 +1344,7 @@ void App::render_library() {
     display_.flush_full(full ? hal::RefreshMode::FullCleanup : hal::RefreshMode::StandardText);
     last_rendered_view_ = AppView::Library;
     last_rendered_category_ = current_category_;
+    last_library_page_ = library_page_;
 }
 
 void App::render_settings() {
@@ -1361,11 +1362,23 @@ void App::render_settings() {
     settings_view_->render(c, w, h);
     draw_toast(c);
 
-    hal::RefreshMode mode = (last_rendered_view_ != AppView::Settings)
-                                ? hal::RefreshMode::FullCleanup
-                                : hal::RefreshMode::FastMono;
+    const SettingsRoute route = settings_view_->current_route();
+    const int page = settings_view_->current_page();
+    const bool kb_open = settings_view_->keyboard_open();
+    const bool ov = settings_view_->overlay_mode();
+    const bool full = (last_rendered_view_ != AppView::Settings ||
+                       last_settings_route_ != route ||
+                       last_settings_page_ != page ||
+                       last_settings_keyboard_open_ != kb_open ||
+                       last_settings_overlay_ != ov);
+    const hal::RefreshMode mode = full ? hal::RefreshMode::FullCleanup
+                                       : hal::RefreshMode::StandardText;
     display_.flush_full(mode);
     last_rendered_view_ = AppView::Settings;
+    last_settings_route_ = route;
+    last_settings_page_ = page;
+    last_settings_keyboard_open_ = kb_open;
+    last_settings_overlay_ = ov;
 }
 
 void App::render_toc() {
@@ -1425,9 +1438,10 @@ void App::render_toc() {
                         "toc_page");
 
     draw_toast(c);
-    display_.flush_full(last_rendered_view_ != AppView::Toc ? hal::RefreshMode::FullCleanup
-                                                            : hal::RefreshMode::FastMono);
+    const bool full = (last_rendered_view_ != AppView::Toc || last_toc_page_ != toc_page_);
+    display_.flush_full(full ? hal::RefreshMode::FullCleanup : hal::RefreshMode::StandardText);
     last_rendered_view_ = AppView::Toc;
+    last_toc_page_ = toc_page_;
 }
 
 void App::render_opds() {

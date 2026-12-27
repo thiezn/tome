@@ -1220,6 +1220,253 @@ void test_settings_hitboxes_all_tabs() {
     fs::remove_all(dir);
 }
 
+void test_every_screen_refresh_and_layout() {
+    auto rects_overlap = [](const tome::hal::Rect& a, const tome::hal::Rect& b) {
+        return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+    };
+
+    auto check_non_blank = [](const tome::hal::mock::MockDisplay& disp, const char* label) {
+        const int w = disp.width();
+        const int h = disp.height();
+        const uint32_t* fb = disp.framebuffer();
+        bool has_light = false;
+        bool has_dark = false;
+        for (int y = 0; y < h; y += 4) {
+            for (int x = 0; x < w; x += 4) {
+                uint32_t px = fb[static_cast<std::size_t>(y) * w + x] & 0x00FFFFFFu;
+                uint32_t r = (px >> 16) & 0xFFu;
+                uint32_t g = (px >> 8) & 0xFFu;
+                uint32_t b = px & 0xFFu;
+                uint32_t lum = (r * 77u + g * 150u + b * 29u) >> 8;
+                if (lum > 200u) has_light = true;
+                if (lum < 120u) has_dark = true;
+                if (has_light && has_dark) return;
+            }
+        }
+        std::cerr << "[FAIL] screen '" << label << "' appears blank (light=" << has_light
+                  << ", dark=" << has_dark << ")\n";
+        ++g_failed;
+    };
+
+    auto check_hit_registry = [&](const tome::ui::HitRegistry& reg, int w, int h,
+                                  bool modal_open, const char* label) {
+        const auto& all = reg.entries();
+        std::size_t start = 0;
+        if (modal_open) {
+            bool found_guard = false;
+            for (std::size_t i = 0; i < all.size(); ++i) {
+                if (all[i].tag == "kb_guard") {
+                    start = i + 1;  // Ignore kb_guard and everything underneath the modal.
+                    found_guard = true;
+                    break;
+                }
+            }
+            if (!found_guard) {
+                std::cerr << "[FAIL] screen '" << label << "' missing kb_guard while keyboard open\n";
+                ++g_failed;
+            }
+        }
+
+        for (std::size_t i = start; i < all.size(); ++i) {
+            const auto& r = all[i].rect;
+            if (r.w <= 0 || r.h <= 0 || r.x < 0 || r.y < 0 || r.x + r.w > w || r.y + r.h > h) {
+                std::cerr << "[FAIL] screen '" << label << "' hitbox out of bounds: tag='"
+                          << all[i].tag << "' rect=(" << r.x << "," << r.y << "," << r.w << ","
+                          << r.h << ") screen=" << w << "x" << h << "\n";
+                ++g_failed;
+            }
+            for (std::size_t j = i + 1; j < all.size(); ++j) {
+                if (rects_overlap(r, all[j].rect)) {
+                    std::cerr << "[FAIL] screen '" << label << "' overlapping hitboxes: '"
+                              << all[i].tag << "' (" << r.x << "," << r.y << "," << r.w << ","
+                              << r.h << ") vs '" << all[j].tag << "' (" << all[j].rect.x << ","
+                              << all[j].rect.y << "," << all[j].rect.w << "," << all[j].rect.h
+                              << ")\n";
+                    ++g_failed;
+                }
+            }
+        }
+    };
+
+    struct LayoutMode {
+        const char* name;
+        int rotation;
+        bool overlay;
+    };
+    const LayoutMode modes[] = {
+        {"portrait", 0, false},
+        {"overlay", 0, true},
+        {"landscape", 90, false},
+    };
+
+    for (const auto& lm : modes) {
+        fs::path dir = make_temp_dir(std::string("every_screen_") + lm.name);
+        fs::create_directories(dir / "Fiction");
+        fs::path book = dir / "Fiction" / "Sample.md";
+        {
+            std::ofstream(book) << "# Chapter 1\n\nHello world from Tome.\n\n"
+                                << "## Chapter 2\n\nSecond chapter text.\n";
+        }
+
+        tome::hal::mock::MockDisplay disp(1264, 1680, 300);
+        tome::hal::mock::MockInput input;
+        tome::hal::mock::MockFrontlight light;
+        tome::hal::mock::MockPowerWifi wifi;
+        tome::hal::mock::MockBluetooth bt;
+
+        tome::ui::AppConfig cfg;
+        cfg.library_dir = dir.string();
+        cfg.data_dir = (dir / "data").string();
+        cfg.initial_book = book.string();
+
+        tome::ui::App app(disp, input, light, wifi, bt, cfg);
+        CHECK(app.init());
+        if (lm.rotation != 0) {
+            app.set_screen_rotation(lm.rotation, false);
+        }
+
+        const int w = disp.width();
+        const int h = disp.height();
+
+        auto verify_app_view = [&](tome::ui::AppView v, const char* label, bool check_toc = false) {
+            app.set_view(v);
+            app.render();
+            CHECK(disp.refresh_stats().last_mode == tome::hal::RefreshMode::FullCleanup);
+            check_non_blank(disp, label);
+            if (check_toc) {
+                check_hit_registry(app.toc_hits(), w, h, false, label);
+            }
+        };
+
+        verify_app_view(tome::ui::AppView::Library, "Library_folders");
+        // Enter first folder (handle_event already renders with FullCleanup)
+        uint64_t full_before = disp.refresh_stats().full_refreshes;
+        input.push_tap(300, 220, 100, 40);
+        tome::hal::InputEvent ev;
+        while (input.poll_event(ev, 0)) app.handle_event(ev);
+        CHECK(disp.refresh_stats().full_refreshes > full_before);
+        CHECK(disp.refresh_stats().last_mode == tome::hal::RefreshMode::FullCleanup);
+        check_non_blank(disp, "Library_books");
+
+        verify_app_view(tome::ui::AppView::Reader, "Reader");
+        verify_app_view(tome::ui::AppView::Toc, "Toc", true);
+        verify_app_view(tome::ui::AppView::Opds, "Opds");
+        verify_app_view(tome::ui::AppView::Usbms, "Usbms");
+
+        app.set_view(tome::ui::AppView::Settings);
+        app.settings_view().set_overlay_mode(lm.overlay);
+
+        auto verify_settings = [&](const char* label) {
+            app.render();
+            if (disp.refresh_stats().last_mode != tome::hal::RefreshMode::FullCleanup) {
+                std::cerr << "[FAIL] " << lm.name << "/" << label
+                          << " did not trigger FullCleanup (got mode="
+                          << static_cast<int>(disp.refresh_stats().last_mode) << ")\n";
+                ++g_failed;
+            }
+            check_non_blank(disp, label);
+            check_hit_registry(app.settings_view().hit_registry(), w, h,
+                               app.settings_view().keyboard_open(), label);
+        };
+
+        // Display p1 & p2
+        app.settings_view().open(tome::ui::SettingsTab::Display);
+        verify_settings("Display_p1");
+
+        auto verify_last_full = [&](const char* label) {
+            if (disp.refresh_stats().last_mode != tome::hal::RefreshMode::FullCleanup) {
+                std::cerr << "[FAIL] " << lm.name << "/" << label
+                          << " did not trigger FullCleanup (got mode="
+                          << static_cast<int>(disp.refresh_stats().last_mode) << ")\n";
+                ++g_failed;
+            }
+            check_non_blank(disp, label);
+            check_hit_registry(app.settings_view().hit_registry(), w, h,
+                               app.settings_view().keyboard_open(), label);
+        };
+
+        // In-place control update in Settings MUST use StandardText (never FastMono!)
+        CHECK(tap_settings_tag(app, input, "disp_bright_plus", 200));
+        CHECK(disp.refresh_stats().last_mode == tome::hal::RefreshMode::StandardText);
+        CHECK(disp.refresh_stats().last_mode != tome::hal::RefreshMode::FastMono);
+
+        app.settings_view().set_current_page(1);
+        verify_settings("Display_p2");
+
+        // Connectivity
+        app.settings_view().open(tome::ui::SettingsTab::Connectivity);
+        verify_settings("Connectivity");
+
+        // Wi-Fi + power toggle (in-place StandardText) + keyboard modal
+        app.settings_view().push_route(tome::ui::SettingsRoute::Wifi, "Wi-Fi");
+        verify_settings("Wifi_off");
+
+        CHECK(tap_settings_tag(app, input, "wifi_power", 300));
+        CHECK(disp.refresh_stats().last_mode == tome::hal::RefreshMode::StandardText);
+        CHECK(disp.refresh_stats().last_mode != tome::hal::RefreshMode::FastMono);
+        check_hit_registry(app.settings_view().hit_registry(), w, h, false, "Wifi_on");
+
+        CHECK(tap_settings_tag(app, input, "wifi_net_0", 400));
+        verify_last_full("Wifi_keyboard");
+
+        // Tap inside modal empty area; modal must absorb taps and not leak underneath.
+        const auto* guard = app.settings_view().find_hit_tag("kb_guard");
+        CHECK(guard != nullptr);
+        if (guard) {
+            int gx = guard->x + 6;
+            int gy = guard->y + 6;
+            input.push_tap(gx, gy, 500, 40);
+            while (input.poll_event(ev, 0)) app.handle_event(ev);
+            CHECK(app.settings_view().keyboard_open() == true);
+            CHECK(app.settings_view().current_route() == tome::ui::SettingsRoute::Wifi);
+        }
+        CHECK(tap_settings_tag(app, input, "kb_cancel", 600));
+        verify_last_full("Wifi_after_keyboard_close");
+
+        // Bluetooth & 8BitDo Micro
+        app.settings_view().open(tome::ui::SettingsTab::Connectivity);
+        verify_settings("Connectivity_return");
+        app.settings_view().push_route(tome::ui::SettingsRoute::Bluetooth, "Bluetooth");
+        verify_settings("Bluetooth");
+        app.settings_view().push_route(tome::ui::SettingsRoute::BluetoothController, "8BitDo Micro");
+        verify_settings("BluetoothController");
+
+        // Book Sync API
+        app.settings_view().open(tome::ui::SettingsTab::Connectivity);
+        verify_settings("Connectivity_sync");
+        app.settings_view().push_route(tome::ui::SettingsRoute::BookSync, "Book Sync API");
+        verify_settings("BookSync");
+
+        // SSH Daemon
+        app.settings_view().open(tome::ui::SettingsTab::Connectivity);
+        verify_settings("Connectivity_ssh");
+        app.settings_view().push_route(tome::ui::SettingsRoute::SshDaemon, "SSH Daemon");
+        verify_settings("SshDaemon");
+
+        // Network Advanced
+        app.settings_view().open(tome::ui::SettingsTab::Connectivity);
+        verify_settings("Connectivity_net");
+        app.settings_view().push_route(tome::ui::SettingsRoute::NetworkAdvanced, "Network Advanced");
+        verify_settings("NetworkAdvanced");
+
+        // Interface p1 & p2
+        app.settings_view().open(tome::ui::SettingsTab::Interface);
+        verify_settings("Interface_p1");
+        app.settings_view().set_current_page(1);
+        verify_settings("Interface_p2");
+
+        // Corner Config & Action Picker
+        app.settings_view().open(tome::ui::SettingsTab::Interface);
+        verify_settings("Interface_return");
+        app.settings_view().push_route(tome::ui::SettingsRoute::CornerConfig, "Top Left", 0, 0);
+        verify_settings("CornerConfig");
+        app.settings_view().push_route(tome::ui::SettingsRoute::CornerActionPicker, "Single Tap", 0, 0);
+        verify_settings("CornerActionPicker");
+
+        fs::remove_all(dir);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1238,6 +1485,7 @@ int main() {
     run_test("rotation_and_touch_bijection", test_rotation_and_touch_bijection);
     run_test("standby_resume_debounce_and_cleanup", test_standby_resume_debounce_and_cleanup);
     run_test("settings_hitboxes_all_tabs", test_settings_hitboxes_all_tabs);
+    run_test("every_screen_refresh_and_layout", test_every_screen_refresh_and_layout);
 
     std::cout << "\nSummary: " << g_passed << " test groups passed, " << g_failed << " assertions failed.\n";
     return g_failed == 0 ? 0 : 1;

@@ -140,6 +140,7 @@ public:
 
     // Inspection helpers for automated tests
     const hal::Rect* find_hit_tag(const std::string& tag) const { return hits_.find_tag(tag); }
+    const HitRegistry& hit_registry() const { return hits_; }
 
     static const std::vector<hal::CornerAction>& selectable_actions();
 

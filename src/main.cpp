@@ -251,54 +251,141 @@ int dump_screenshots(const std::string& out_dir_str) {
         return 1;
     }
 
-    // 1. Library View
+    // Helper to tap a tagged SettingsView control cleanly.
+    auto tap_xy = [&](int x, int y, uint64_t ts) {
+        app.handle_event({tome::hal::InputEventType::TouchDown, x, y, 0,
+                          tome::hal::KeyCode::Unknown, 0, ts});
+        app.handle_event({tome::hal::InputEventType::TouchUp, x, y, 0,
+                          tome::hal::KeyCode::Unknown, 0, ts + 40});
+    };
+    auto tap_tag = [&](const std::string& tag, uint64_t ts) {
+        app.render();
+        const auto* r = app.settings_view().find_hit_tag(tag);
+        if (r) tap_xy(r->x + r->w / 2, r->y + r->h / 2, ts);
+    };
+
+    // 1. Library Folders View
     app.set_view(tome::ui::AppView::Library);
     app.render();
-    display.save_ppm((out_dir / "01_library.ppm").string());
+    display.save_ppm((out_dir / "01_library_folders.ppm").string());
 
-    // 2. Reader View (Light Mode)
+    // 2. Library Books View (enter first folder)
+    tap_xy(300, 220, 100);
+    app.render();
+    display.save_ppm((out_dir / "02_library_books.ppm").string());
+
+    // 3. Reader View (Light Mode)
     app.open_book(sample_md.string());
     app.set_font_size(10.0f);
     app.tick(5000);  // Let the font-size toast expire for a clean reader capture.
     app.render();
-    display.save_ppm((out_dir / "02_reader_light.ppm").string());
+    display.save_ppm((out_dir / "03_reader_light.ppm").string());
 
-    // 3. Reader View (Dark Mode + toast HUD)
+    // 4. Reader View (Dark Mode + toast HUD)
     app.toggle_dark_mode();
     app.render();
-    display.save_ppm((out_dir / "03_reader_dark.ppm").string());
+    display.save_ppm((out_dir / "04_reader_dark.ppm").string());
 
-    // 4. Settings Overlay - Display Tab
+    // 5. Table of Contents View
     app.toggle_dark_mode();
     app.tick(10000);
+    app.set_view(tome::ui::AppView::Toc);
+    app.render();
+    display.save_ppm((out_dir / "05_toc.ppm").string());
+
+    // 6. Settings - Display Tab Page 1
     app.set_view(tome::ui::AppView::Settings);
+    app.settings_view().set_overlay_mode(false);
     app.settings_view().open(tome::ui::SettingsTab::Display);
     app.render();
-    display.save_ppm((out_dir / "04_settings_display.ppm").string());
+    display.save_ppm((out_dir / "06_settings_display_p1.ppm").string());
 
-    // 5. Settings Overlay - Connectivity Tab
+    // 7. Settings - Display Tab Page 2
+    app.settings_view().set_current_page(1);
+    app.render();
+    display.save_ppm((out_dir / "07_settings_display_p2.ppm").string());
+
+    // 8. Settings - Connectivity Tab
     app.settings_view().open(tome::ui::SettingsTab::Connectivity);
     app.render();
-    display.save_ppm((out_dir / "05_settings_connectivity.ppm").string());
+    display.save_ppm((out_dir / "08_settings_connectivity.ppm").string());
 
-    // 6. Settings Overlay - 8BitDo Micro Configurator
+    // 9. Settings - Wi-Fi Submenu (powered on & scanned)
+    app.settings_view().push_route(tome::ui::SettingsRoute::Wifi, "Wi-Fi");
+    tap_tag("wifi_power", 200);
+    app.tick(12000);
+    app.render();
+    display.save_ppm((out_dir / "09_settings_wifi.ppm").string());
+
+    // 10. Settings - Wi-Fi Keyboard Modal (tap first secured network)
+    tap_tag("wifi_net_0", 300);
+    app.tick(15000);
+    app.render();
+    display.save_ppm((out_dir / "10_settings_wifi_keyboard.ppm").string());
+    tap_tag("kb_cancel", 400);
+
+    // 11. Settings - Bluetooth Submenu
+    app.settings_view().open(tome::ui::SettingsTab::Connectivity);
     app.settings_view().push_route(tome::ui::SettingsRoute::Bluetooth, "Bluetooth");
+    app.render();
+    display.save_ppm((out_dir / "11_settings_bluetooth.ppm").string());
+
+    // 12. Settings - 8BitDo Micro Configurator
     app.settings_view().push_route(tome::ui::SettingsRoute::BluetoothController, "8BitDo Micro");
     app.render();
-    display.save_ppm((out_dir / "06_settings_8bitdo.ppm").string());
+    display.save_ppm((out_dir / "12_settings_8bitdo.ppm").string());
 
-    // 7. Settings Overlay - Interface Corner Hotspots
+    // 13. Settings - Book Sync API Submenu
+    app.settings_view().open(tome::ui::SettingsTab::Connectivity);
+    app.settings_view().push_route(tome::ui::SettingsRoute::BookSync, "Book Sync API");
+    app.render();
+    display.save_ppm((out_dir / "13_settings_book_sync.ppm").string());
+
+    // 14. Settings - SSH Daemon Submenu
+    app.settings_view().open(tome::ui::SettingsTab::Connectivity);
+    app.settings_view().push_route(tome::ui::SettingsRoute::SshDaemon, "SSH Daemon");
+    app.render();
+    display.save_ppm((out_dir / "14_settings_ssh.ppm").string());
+
+    // 15. Settings - Network Advanced Submenu
+    app.settings_view().open(tome::ui::SettingsTab::Connectivity);
+    app.settings_view().push_route(tome::ui::SettingsRoute::NetworkAdvanced, "Network Advanced");
+    app.render();
+    display.save_ppm((out_dir / "15_settings_network_adv.ppm").string());
+
+    // 16. Settings - Interface Tab Page 1 (Corner Hotspots)
     app.settings_view().open(tome::ui::SettingsTab::Interface);
     app.render();
-    display.save_ppm((out_dir / "07_settings_interface.ppm").string());
+    display.save_ppm((out_dir / "16_settings_interface_p1.ppm").string());
 
-    // 8. OPDS Catalogs View
+    // 17. Settings - Interface Tab Page 2 (Device & System)
+    app.settings_view().set_current_page(1);
+    app.render();
+    display.save_ppm((out_dir / "17_settings_interface_p2.ppm").string());
+
+    // 18. Settings - Corner Config
+    app.settings_view().open(tome::ui::SettingsTab::Interface);
+    app.settings_view().push_route(tome::ui::SettingsRoute::CornerConfig, "Top Left", 0, 0);
+    app.render();
+    display.save_ppm((out_dir / "18_settings_corner_config.ppm").string());
+
+    // 19. Settings - Corner Action Picker
+    app.settings_view().push_route(tome::ui::SettingsRoute::CornerActionPicker, "Single Tap", 0, 0);
+    app.render();
+    display.save_ppm((out_dir / "19_settings_corner_picker.ppm").string());
+
+    // 20. OPDS Catalogs View
     app.set_view(tome::ui::AppView::Opds);
     app.render();
-    display.save_ppm((out_dir / "08_opds.ppm").string());
+    display.save_ppm((out_dir / "20_opds.ppm").string());
+
+    // 21. USB Mass Storage View
+    app.set_view(tome::ui::AppView::Usbms);
+    app.render();
+    display.save_ppm((out_dir / "21_usbms.ppm").string());
 
     fs::remove_all(tmp_lib, ec);
-    std::cout << "Saved 8 screenshots to " << out_dir << "\n";
+    std::cout << "Saved 21 screenshots to " << out_dir << "\n";
     return 0;
 }
 
