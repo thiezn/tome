@@ -426,17 +426,52 @@ void test_hotspots_touch_lock_display_and_frontlight() {
     CHECK(disp.refresh_stats().full_refreshes >= 1);
     CHECK(disp.refresh_stats().partial_refreshes >= 1);
 
+    // Power button short press toggles STANDBY (NOT touch lock!).
+    int bright_before_sleep = light.brightness();
+    tome::hal::InputEvent pdown{tome::hal::InputEventType::KeyPress, 0, 0, 0,
+                                tome::hal::KeyCode::Power, 116, 3000};
+    tome::hal::InputEvent pup{tome::hal::InputEventType::KeyRelease, 0, 0, 0,
+                              tome::hal::KeyCode::Power, 116, 3150};
+    app.handle_event(pdown);
+    app.handle_event(pup);
+    CHECK(app.is_sleeping() == true);
+    CHECK(app.is_touch_locked() == false);
+    CHECK(light.brightness() == 0);
+
+    // Touch tap while sleeping must be ignored.
+    std::size_t pg_sleeping = app.current_page();
+    input.push_tap(520, 400, 3300);
+    while (input.poll_event(ev, 0)) app.handle_event(ev);
+    CHECK(app.current_page() == pg_sleeping);
+
+    // Second short press wakes and restores frontlight brightness.
+    app.handle_event({tome::hal::InputEventType::KeyPress, 0, 0, 0,
+                      tome::hal::KeyCode::Power, 116, 4000});
+    app.handle_event({tome::hal::InputEventType::KeyRelease, 0, 0, 0,
+                      tome::hal::KeyCode::Power, 116, 4120});
+    CHECK(app.is_sleeping() == false);
+    CHECK(light.brightness() == bright_before_sleep);
+
+    // Power button long hold (>= 2000ms) triggers Power Off.
+    app.handle_event({tome::hal::InputEventType::KeyPress, 0, 0, 0,
+                      tome::hal::KeyCode::Power, 116, 5000});
+    app.tick(7200);
+    CHECK(wifi.should_power_off() == true);
+    CHECK(app.is_touch_locked() == false);
+
     fs::remove_all(dir);
 }
 
 void test_sqlite_wifi_usbms_bluetooth() {
     fs::path dir = make_temp_dir("sys");
     fs::create_directories(dir / ".adds" / "koreader");
-    fs::create_directories(dir / ".books");
+    fs::create_directories(dir / ".books" / "Fantasy");
+    fs::create_directories(dir / ".books" / "Electronics");
     fs::create_directories(dir / "Books");
     {
         std::ofstream(dir / ".adds" / "koreader" / "hidden.epub") << "skip";
-        std::ofstream(dir / ".books" / "kobo_book.epub") << "kobo";
+        std::ofstream(dir / ".books" / "Fantasy" / "kobo_book.epub") << "kobo";
+        std::ofstream(dir / ".books" / "Electronics" / "circuits.pdf") << "elec";
         std::ofstream(dir / "Books" / "visible.epub") << "book";
     }
 
@@ -445,10 +480,16 @@ void test_sqlite_wifi_usbms_bluetooth() {
         tome::library::Database db;
         CHECK(db.open(db_path));
         int found = db.scan_library_dir(dir.string());
-        CHECK(found == 2);  // Found Books/visible.epub + .books/kobo_book.epub; skipped .adds/koreader!
+        CHECK(found == 3);  // Skipped .adds/koreader!
+
+        auto cats = db.list_categories();
+        CHECK(cats.size() == 3);  // Electronics, Fantasy, Uncategorized
+        CHECK(db.list_books_in_category("Fantasy").size() == 1);
+        CHECK(db.list_books_in_category("Electronics").size() == 1);
+        CHECK(db.list_books_in_category("Uncategorized").size() == 1);
 
         auto books = db.list_books();
-        CHECK(books.size() == 2);
+        CHECK(books.size() == 3);
         tome::library::ReadingState st;
         st.book_id = books[0].id;
         st.chapter_idx = 2;
@@ -465,7 +506,7 @@ void test_sqlite_wifi_usbms_bluetooth() {
         tome::library::Database db;
         CHECK(db.open(db_path));
         auto books = db.list_books();
-        CHECK(books.size() == 2);
+        CHECK(books.size() == 3);
         tome::library::ReadingState loaded;
         CHECK(db.load_reading_state(books[0].id, loaded));
         CHECK(loaded.chapter_idx == 2);

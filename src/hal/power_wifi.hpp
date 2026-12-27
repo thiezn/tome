@@ -55,8 +55,14 @@ public:
     // System lifecycle requests
     virtual void request_exit_to_nickel() = 0;
     virtual void request_reboot() = 0;
+    virtual void request_power_off() = 0;
     virtual bool should_exit_to_nickel() const = 0;
     virtual bool should_reboot() const = 0;
+    virtual bool should_power_off() const = 0;
+
+    // Hardware suspend-to-RAM. Returns true if OS suspended and has now resumed,
+    // false if software standby should be used instead (e.g. plugged into USB on MTK).
+    virtual bool suspend_to_ram() { return false; }
 };
 
 struct WifiGuard {

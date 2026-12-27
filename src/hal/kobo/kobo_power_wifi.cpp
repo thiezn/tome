@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <fstream>
 #include <vector>
 
@@ -201,6 +202,49 @@ bool KoboPowerWifi::enter_usbms(const std::string& device_node, const std::strin
         return true;
     }
     return false;
+}
+
+bool KoboPowerWifi::suspend_to_ram() {
+    // CRITICAL MT8113 safety: suspending while plugged into USB/AC hangs the kernel.
+    if (is_charging()) {
+        std::fprintf(stderr, "[KoboPower] skipping kernel suspend while charging; using software standby\n");
+        return false;
+    }
+    for (const char* online_path : {
+             "/sys/class/power_supply/bd71827_ac/online",
+             "/sys/class/power_supply/usb/online",
+         }) {
+        std::ifstream in(online_path);
+        int online = 0;
+        if (in >> online && online != 0) {
+            std::fprintf(stderr, "[KoboPower] external power online (%s); using software standby\n",
+                         online_path);
+            return false;
+        }
+    }
+
+    force_wifi_off();
+    {
+        std::ofstream ext("/sys/power/state-extended");
+        if (ext) ext << "1\n";
+    }
+    sync();
+    usleep(400000);
+
+    bool suspended = false;
+    {
+        std::ofstream st("/sys/power/state");
+        if (st) {
+            st << "mem\n";
+            st.flush();
+            suspended = static_cast<bool>(st);
+        }
+    }
+    {
+        std::ofstream ext("/sys/power/state-extended");
+        if (ext) ext << "0\n";
+    }
+    return suspended;
 }
 
 bool KoboPowerWifi::exit_usbms() {

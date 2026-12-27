@@ -90,9 +90,6 @@ UiAction GestureRecognizer::action_for_key(KeyCode key) const {
         case KeyCode::BtDarkMode:
             out.type = UiActionType::ToggleDarkMode;
             break;
-        case KeyCode::Power:
-            out.type = UiActionType::ToggleTouchLock;
-            break;
         default:
             break;
     }
@@ -109,10 +106,30 @@ UiAction GestureRecognizer::process(const InputEvent& ev) {
 
         case InputEventType::KeyPress:
         case InputEventType::BluetoothHidKey:
+            if (ev.key == KeyCode::Power) {
+                power_down_ = true;
+                power_down_ms_ = ev.timestamp_ms;
+                power_long_fired_ = false;
+                return out;
+            }
             // Physical buttons and Bluetooth HID remain active even when touch is locked.
             return action_for_key(ev.key);
 
         case InputEventType::KeyRelease:
+            if (ev.key == KeyCode::Power && power_down_) {
+                uint64_t dur = (ev.timestamp_ms >= power_down_ms_)
+                                   ? (ev.timestamp_ms - power_down_ms_)
+                                   : 0;
+                bool fired = power_long_fired_;
+                power_down_ = false;
+                power_long_fired_ = false;
+                if (!fired) {
+                    out.from_touch = false;
+                    out.type = (dur >= static_cast<uint64_t>(cfg_.power_hold_ms))
+                                   ? UiActionType::PowerOff
+                                   : UiActionType::ToggleStandby;
+                }
+            }
             return out;
 
         case InputEventType::TouchDown:
@@ -193,6 +210,17 @@ UiAction GestureRecognizer::process(const InputEvent& ev) {
             break;
     }
 
+    return out;
+}
+
+UiAction GestureRecognizer::check_timers(uint64_t now_ms) {
+    UiAction out;
+    if (power_down_ && !power_long_fired_ && now_ms >= power_down_ms_ &&
+        (now_ms - power_down_ms_) >= static_cast<uint64_t>(cfg_.power_hold_ms)) {
+        power_long_fired_ = true;
+        out.type = UiActionType::PowerOff;
+        out.from_touch = false;
+    }
     return out;
 }
 

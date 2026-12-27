@@ -13,9 +13,15 @@ struct BookRecord {
     std::string title;
     std::string author;
     std::string format;
+    std::string category;
     int64_t file_size = 0;
     int64_t mtime = 0;
     int64_t added_at = 0;
+};
+
+struct CategorySummary {
+    std::string name;
+    std::size_t book_count = 0;
 };
 
 struct ReadingState {
@@ -55,6 +61,8 @@ public:
     int64_t upsert_book(const BookRecord& book);
     bool get_book_by_path(const std::string& path, BookRecord& out) const;
     std::vector<BookRecord> list_books() const;
+    std::vector<CategorySummary> list_categories() const;
+    std::vector<BookRecord> list_books_in_category(const std::string& category) const;
 
     // Scans root_dir recursively for .epub, .pdf, .html, .htm, .xhtml, .md, .txt
     // while skipping hidden directories (.kobo, .adds, .git, .Trash, etc.).

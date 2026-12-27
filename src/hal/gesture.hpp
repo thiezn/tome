@@ -34,6 +34,7 @@ struct GestureConfig {
     int corner_size = 140;
     int swipe_threshold = 80;
     int unlock_long_press_ms = 600;
+    int power_hold_ms = 2000;
     std::array<CornerAction, 4> corners = {
         CornerAction::ToggleDarkMode,   // TopLeft
         CornerAction::ToggleTouchLock,  // TopRight
@@ -53,6 +54,8 @@ enum class UiActionType {
     BrightnessUp,
     BrightnessDown,
     FullRefresh,
+    ToggleStandby,
+    PowerOff,
     Quit
 };
 
@@ -88,6 +91,7 @@ public:
     //  - Physical buttons and Bluetooth HID remain 100% active.
     //  - Long-pressing (>= unlock_long_press_ms) on the ToggleTouchLock corner unlocks touch.
     UiAction process(const InputEvent& ev);
+    UiAction check_timers(uint64_t now_ms);
 
 private:
     int hit_test_corner(int x, int y) const;
@@ -102,6 +106,9 @@ private:
     int down_y_ = 0;
     uint64_t down_time_ms_ = 0;
     int down_corner_ = -1;
+    bool power_down_ = false;
+    uint64_t power_down_ms_ = 0;
+    bool power_long_fired_ = false;
 };
 
 }  // namespace tome::hal

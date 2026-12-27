@@ -61,6 +61,9 @@ public:
     std::size_t current_page() const { return page_idx_; }
     std::size_t chapter_page_count() const;
     bool is_touch_locked() const { return gestures_.touch_locked(); }
+    bool is_sleeping() const { return sleeping_; }
+    const std::string& current_category() const { return current_category_; }
+    const std::vector<library::CategorySummary>& categories() const { return categories_; }
     const layout::LayoutConfig& layout_config() const { return layout_cfg_; }
     const std::string& last_toast() const { return toast_text_; }
 
@@ -73,6 +76,8 @@ public:
     void prev_page();
     void toggle_dark_mode();
     void toggle_touch_lock();
+    void toggle_standby();
+    void trigger_power_off();
     void step_brightness(int delta);
     void step_warmth(int delta);
 
@@ -80,7 +85,9 @@ private:
     void load_settings();
     void save_settings();
     void save_current_book_state();
+    void refresh_library_lists();
     void repaginate_current_chapter();
+    void render_sleep_screen(const std::string& headline, const std::string& subtitle);
     void render_reader();
     void render_library();
     void render_settings();
@@ -108,6 +115,8 @@ private:
 
     AppView view_ = AppView::Library;
     std::size_t library_page_ = 0;
+    std::string current_category_;  // empty = folder list, "__ALL__" = all books, else folder name
+    std::vector<library::CategorySummary> categories_;
     std::vector<library::BookRecord> books_;
     std::vector<library::OpdsCatalogRecord> opds_catalogs_;
     std::unique_ptr<doc::Document> doc_;
@@ -120,6 +129,9 @@ private:
     std::string toast_text_;
     uint64_t toast_until_ms_ = 0;
     uint64_t last_now_ms_ = 0;
+    uint64_t ignore_power_until_ms_ = 0;
+    int saved_brightness_ = 40;
+    bool sleeping_ = false;
     bool running_ = true;
 };
 

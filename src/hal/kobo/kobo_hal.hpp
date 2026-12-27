@@ -9,6 +9,7 @@
 #include "hal/power_wifi.hpp"
 
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -80,6 +81,9 @@ private:
         std::string name;
         bool is_touch = false;
         bool is_bt_hid = false;
+        bool uses_tracking_id = false;
+        bool uses_btn_touch = false;
+        int current_slot = 0;
         int min_x = 0;
         int max_x = 1264;
         int min_y = 0;
@@ -90,6 +94,10 @@ private:
         bool pending_down = false;
         bool pending_up = false;
         bool pending_move = false;
+        bool saw_contact_in_frame = false;
+        bool saw_mt_sync = false;
+        bool saw_position_in_frame = false;
+        int debug_events_logged = 0;
     };
 
     void close_all();
@@ -103,6 +111,7 @@ private:
     int epoll_fd_ = -1;
     int inotify_fd_ = -1;
     std::vector<InputDevice> devices_;
+    std::deque<InputEvent> pending_events_;
 };
 
 class KoboFrontlight : public FrontlightHAL {
@@ -162,8 +171,11 @@ public:
 
     void request_exit_to_nickel() override { exit_to_nickel_ = true; }
     void request_reboot() override { reboot_ = true; }
+    void request_power_off() override { power_off_ = true; }
     bool should_exit_to_nickel() const override { return exit_to_nickel_; }
     bool should_reboot() const override { return reboot_; }
+    bool should_power_off() const override { return power_off_; }
+    bool suspend_to_ram() override;
 
 private:
     bool enable_wifi_hw();
@@ -185,6 +197,7 @@ private:
 
     bool exit_to_nickel_ = false;
     bool reboot_ = false;
+    bool power_off_ = false;
 };
 
 class KoboBluetooth : public BluetoothHAL {

@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 
 namespace tome::hal::kobo {
@@ -88,10 +89,19 @@ void KoboInput::open_device(const std::string& path) {
                      lname.find("bluetooth") != std::string::npos ||
                      lname.find("gamepad") != std::string::npos);
 
+    unsigned long ev_bits[(EV_MAX / (8 * sizeof(unsigned long))) + 1] = {};
     unsigned long abs_bits[(ABS_MAX / (8 * sizeof(unsigned long))) + 1] = {};
-    if (ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abs_bits)), abs_bits) >= 0) {
+    unsigned long key_bits[(KEY_MAX / (8 * sizeof(unsigned long))) + 1] = {};
+
+    (void)ioctl(fd, EVIOCGBIT(0, sizeof(ev_bits)), ev_bits);
+    if (test_bit(ev_bits, EV_KEY)) {
+        (void)ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(key_bits)), key_bits);
+        dev.uses_btn_touch = test_bit(key_bits, BTN_TOUCH);
+    }
+    if (test_bit(ev_bits, EV_ABS) && ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abs_bits)), abs_bits) >= 0) {
         if (test_bit(abs_bits, ABS_MT_POSITION_X) || test_bit(abs_bits, ABS_X)) {
             dev.is_touch = true;
+            dev.uses_tracking_id = test_bit(abs_bits, ABS_MT_TRACKING_ID);
             input_absinfo ax{}, ay{};
             int x_code = test_bit(abs_bits, ABS_MT_POSITION_X) ? ABS_MT_POSITION_X : ABS_X;
             int y_code = test_bit(abs_bits, ABS_MT_POSITION_Y) ? ABS_MT_POSITION_Y : ABS_Y;
@@ -113,6 +123,12 @@ void KoboInput::open_device(const std::string& path) {
         close(fd);
         return;
     }
+
+    std::fprintf(stderr,
+                 "[KoboInput] opened %s name='%s' touch=%d bt=%d x=[%d..%d] y=[%d..%d] tid=%d btn_touch=%d\n",
+                 dev.path.c_str(), dev.name.c_str(), dev.is_touch ? 1 : 0, dev.is_bt_hid ? 1 : 0,
+                 dev.min_x, dev.max_x, dev.min_y, dev.max_y,
+                 dev.uses_tracking_id ? 1 : 0, dev.uses_btn_touch ? 1 : 0);
 
     devices_.push_back(std::move(dev));
 }
@@ -188,6 +204,11 @@ KeyCode KoboInput::map_physical_key(uint16_t code) const {
 }
 
 bool KoboInput::poll_event(InputEvent& out, int timeout_ms) {
+    if (!pending_events_.empty()) {
+        out = pending_events_.front();
+        pending_events_.pop_front();
+        return true;
+    }
     if (epoll_fd_ < 0) return false;
 
     epoll_event events[kMaxEpollEvents];
@@ -213,68 +234,137 @@ bool KoboInput::poll_event(InputEvent& out, int timeout_ms) {
                              static_cast<uint64_t>(ie.time.tv_usec) / 1000ULL;
 
             if (ie.type == EV_ABS && it->is_touch) {
+                if (ie.code == ABS_MT_SLOT) {
+                    it->current_slot = ie.value;
+                    continue;
+                }
+                if (it->current_slot != 0) continue;
+
                 if (ie.code == ABS_MT_POSITION_X || ie.code == ABS_X) {
                     it->cur_x = ie.value;
+                    it->saw_position_in_frame = true;
                     it->pending_move = true;
                 } else if (ie.code == ABS_MT_POSITION_Y || ie.code == ABS_Y) {
                     it->cur_y = ie.value;
+                    it->saw_position_in_frame = true;
                     it->pending_move = true;
                 } else if (ie.code == ABS_MT_TRACKING_ID) {
+                    it->uses_tracking_id = true;
                     if (ie.value >= 0) {
-                        it->touch_down = true;
-                        it->pending_down = true;
+                        it->saw_contact_in_frame = true;
+                        if (!it->touch_down) {
+                            it->touch_down = true;
+                            it->pending_down = true;
+                        }
                     } else {
+                        if (it->touch_down) {
+                            it->touch_down = false;
+                            it->pending_up = true;
+                        }
+                    }
+                } else if (ie.code == ABS_MT_PRESSURE || ie.code == ABS_MT_TOUCH_MAJOR ||
+                           ie.code == ABS_MT_WIDTH_MAJOR) {
+                    if (ie.value > 0) {
+                        it->saw_contact_in_frame = true;
+                        if (!it->touch_down) {
+                            it->touch_down = true;
+                            it->pending_down = true;
+                        }
+                    } else if (it->touch_down && !it->uses_tracking_id && !it->uses_btn_touch) {
                         it->touch_down = false;
                         it->pending_up = true;
                     }
                 }
             } else if (ie.type == EV_KEY) {
                 if (ie.code == BTN_TOUCH && it->is_touch) {
+                    it->uses_btn_touch = true;
                     if (ie.value == 1) {
+                        it->saw_contact_in_frame = true;
+                        if (!it->touch_down) {
+                            it->touch_down = true;
+                            it->pending_down = true;
+                        }
+                    } else if (ie.value == 0) {
+                        if (it->touch_down) {
+                            it->touch_down = false;
+                            it->pending_up = true;
+                        }
+                    }
+                } else if (ie.value == 1 || ie.value == 0) {
+                    // Emit both KeyPress (1) and KeyRelease (0); ignore auto-repeat (2).
+                    InputEvent kev{};
+                    kev.raw_code = ie.code;
+                    kev.timestamp_ms = ts_ms;
+                    if (it->is_bt_hid) {
+                        kev.type = (ie.value == 1) ? InputEventType::BluetoothHidKey
+                                                   : InputEventType::KeyRelease;
+                        kev.key = BluetoothHAL::map_8bitdo_keycode(ie.code);
+                    } else {
+                        kev.type = (ie.value == 1) ? InputEventType::KeyPress
+                                                   : InputEventType::KeyRelease;
+                        kev.key = map_physical_key(ie.code);
+                    }
+                    if (kev.key != KeyCode::Unknown) {
+                        pending_events_.push_back(kev);
+                    }
+                }
+            } else if (ie.type == EV_SYN && ie.code == SYN_MT_REPORT && it->is_touch) {
+                it->saw_mt_sync = true;
+            } else if (ie.type == EV_SYN && ie.code == SYN_REPORT && it->is_touch) {
+                // Protocol A fallback when neither ABS_MT_TRACKING_ID nor BTN_TOUCH is used.
+                if (!it->uses_tracking_id && !it->uses_btn_touch) {
+                    if (it->saw_position_in_frame && !it->touch_down) {
                         it->touch_down = true;
                         it->pending_down = true;
-                    } else if (ie.value == 0) {
+                    } else if (it->saw_mt_sync && !it->saw_position_in_frame &&
+                               !it->saw_contact_in_frame && it->touch_down) {
                         it->touch_down = false;
                         it->pending_up = true;
                     }
-                } else if (ie.value == 1) {
-                    out = {};
-                    out.raw_code = ie.code;
-                    out.timestamp_ms = ts_ms;
-                    if (it->is_bt_hid) {
-                        out.type = InputEventType::BluetoothHidKey;
-                        out.key = BluetoothHAL::map_8bitdo_keycode(ie.code);
-                    } else {
-                        out.type = InputEventType::KeyPress;
-                        out.key = map_physical_key(ie.code);
-                    }
-                    if (out.key != KeyCode::Unknown) return true;
                 }
-            } else if (ie.type == EV_SYN && ie.code == SYN_REPORT && it->is_touch) {
+                it->saw_contact_in_frame = false;
+                it->saw_mt_sync = false;
+                it->saw_position_in_frame = false;
+
                 int tx = 0;
                 int ty = 0;
                 transform_touch(it->cur_x, it->cur_y, *it, tx, ty);
+
                 if (it->pending_down) {
                     it->pending_down = false;
                     it->pending_move = false;
-                    out = {InputEventType::TouchDown, tx, ty, 0, KeyCode::Unknown, 0, ts_ms};
-                    return true;
+                    if (it->debug_events_logged < 20) {
+                        ++it->debug_events_logged;
+                        std::fprintf(stderr, "[KoboInput] TouchDown raw=(%d,%d) -> (%d,%d)\n",
+                                     it->cur_x, it->cur_y, tx, ty);
+                    }
+                    pending_events_.push_back(
+                        {InputEventType::TouchDown, tx, ty, 0, KeyCode::Unknown, 0, ts_ms});
+                } else if (it->pending_move && it->touch_down) {
+                    it->pending_move = false;
+                    pending_events_.push_back(
+                        {InputEventType::TouchMove, tx, ty, 0, KeyCode::Unknown, 0, ts_ms});
                 }
                 if (it->pending_up) {
                     it->pending_up = false;
                     it->pending_move = false;
-                    out = {InputEventType::TouchUp, tx, ty, 0, KeyCode::Unknown, 0, ts_ms};
-                    return true;
-                }
-                if (it->pending_move && it->touch_down) {
-                    it->pending_move = false;
-                    out = {InputEventType::TouchMove, tx, ty, 0, KeyCode::Unknown, 0, ts_ms};
-                    return true;
+                    if (it->debug_events_logged < 20) {
+                        ++it->debug_events_logged;
+                        std::fprintf(stderr, "[KoboInput] TouchUp raw=(%d,%d) -> (%d,%d)\n",
+                                     it->cur_x, it->cur_y, tx, ty);
+                    }
+                    pending_events_.push_back(
+                        {InputEventType::TouchUp, tx, ty, 0, KeyCode::Unknown, 0, ts_ms});
                 }
             }
         }
     }
 
+    if (!pending_events_.empty()) {
+        out = pending_events_.front();
+        pending_events_.pop_front();
+        return true;
+    }
     return false;
 }
 

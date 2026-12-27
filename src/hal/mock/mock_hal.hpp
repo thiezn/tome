@@ -120,9 +120,16 @@ public:
 
     void request_exit_to_nickel() override { exit_to_nickel_ = true; }
     void request_reboot() override { reboot_ = true; }
+    void request_power_off() override { power_off_ = true; }
     bool should_exit_to_nickel() const override { return exit_to_nickel_; }
     bool should_reboot() const override { return reboot_; }
+    bool should_power_off() const override { return power_off_; }
+    bool suspend_to_ram() override {
+        ++suspend_count_;
+        return false;
+    }
 
+    int suspend_count() const { return suspend_count_; }
     int wifi_enable_count() const { return enable_count_; }
     int wifi_disable_count() const { return disable_count_; }
     const std::string& connected_ssid() const { return connected_ssid_; }
@@ -145,6 +152,8 @@ private:
     std::string usb_mode_ = "Off";
     bool exit_to_nickel_ = false;
     bool reboot_ = false;
+    bool power_off_ = false;
+    int suspend_count_ = 0;
 };
 
 class MockBluetooth : public BluetoothHAL {

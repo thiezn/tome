@@ -43,7 +43,11 @@ int dump_screenshots(const std::string& out_dir_str) {
     fs::remove_all(tmp_lib, ec);
     fs::create_directories(tmp_lib, ec);
 
-    fs::path sample_md = tmp_lib / "Typography_on_EPaper.md";
+    fs::create_directories(tmp_lib / "Typography", ec);
+    fs::create_directories(tmp_lib / "Engineering", ec);
+    fs::create_directories(tmp_lib / "Field_Guides", ec);
+
+    fs::path sample_md = tmp_lib / "Typography" / "Typography_on_EPaper.md";
     {
         std::ofstream f(sample_md);
         f << "# Typography on Electronic Paper\n\n"
@@ -68,11 +72,11 @@ int dump_screenshots(const std::string& out_dir_str) {
           << "or warm low-light reading sessions.\n";
     }
     {
-        std::ofstream f(tmp_lib / "Design_Notes.txt");
+        std::ofstream f(tmp_lib / "Engineering" / "Design_Notes.txt");
         f << "Design Notes\n\nLightweight offline reader architecture for MediaTek MT8113.\n";
     }
     {
-        std::ofstream f(tmp_lib / "Field_Guide.html");
+        std::ofstream f(tmp_lib / "Field_Guides" / "Field_Guide.html");
         f << "<html><head><title>Field Guide to E Ink</title></head><body>"
           << "<h1>Field Guide to E Ink</h1><p>Waveform selection and ghosting cleanup.</p>"
           << "</body></html>\n";

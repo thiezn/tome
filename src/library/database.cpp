@@ -36,6 +36,36 @@ bool is_supported_book_ext(const std::string& ext) {
            ext == "xhtml" || ext == "md" || ext == "markdown" || ext == "txt";
 }
 
+std::string derive_category(const std::filesystem::path& root_dir,
+                            const std::filesystem::path& file_path) {
+    std::error_code ec;
+    auto rel = std::filesystem::relative(file_path.parent_path(), root_dir, ec);
+    if (ec || rel.empty() || rel == ".") return "Uncategorized";
+
+    std::vector<std::string> parts;
+    for (const auto& p : rel) {
+        std::string s = p.string();
+        if (s.empty() || s == ".") continue;
+        parts.push_back(s);
+    }
+    if (!parts.empty()) {
+        std::string first_low = parts[0];
+        std::transform(first_low.begin(), first_low.end(), first_low.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (first_low == ".books" || first_low == "books") {
+            parts.erase(parts.begin());
+        }
+    }
+    if (parts.empty()) return "Uncategorized";
+
+    std::string out;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) out += "/";
+        out += parts[i];
+    }
+    return out;
+}
+
 }  // namespace
 
 Database::~Database() { close(); }
@@ -83,6 +113,7 @@ bool Database::init_schema() {
             title TEXT NOT NULL,
             author TEXT NOT NULL DEFAULT '',
             format TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT '',
             file_size INTEGER NOT NULL DEFAULT 0,
             mtime INTEGER NOT NULL DEFAULT 0,
             added_at INTEGER NOT NULL
@@ -125,7 +156,10 @@ bool Database::init_schema() {
             password TEXT NOT NULL DEFAULT ''
         );
     )SQL";
-    return exec(schema);
+    bool ok = exec(schema);
+    // Safe migration for existing databases created before folder categorization.
+    exec("ALTER TABLE books ADD COLUMN category TEXT NOT NULL DEFAULT '';");
+    return ok;
 }
 
 void Database::seed_default_catalogs() {
@@ -138,13 +172,14 @@ int64_t Database::upsert_book(const BookRecord& book) {
     if (!db_) return 0;
     auto* db = static_cast<sqlite3*>(db_);
     const char* sql = R"SQL(
-        INSERT INTO books(path, content_hash, title, author, format, file_size, mtime, added_at)
-        VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO books(path, content_hash, title, author, format, category, file_size, mtime, added_at)
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(path) DO UPDATE SET
             content_hash=excluded.content_hash,
             title=excluded.title,
             author=excluded.author,
             format=excluded.format,
+            category=excluded.category,
             file_size=excluded.file_size,
             mtime=excluded.mtime;
     )SQL";
@@ -152,14 +187,16 @@ int64_t Database::upsert_book(const BookRecord& book) {
     if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return 0;
 
     int64_t added = book.added_at > 0 ? book.added_at : now_epoch();
+    std::string cat = book.category.empty() ? "Uncategorized" : book.category;
     sqlite3_bind_text(st, 1, book.path.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st, 2, book.content_hash.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st, 3, book.title.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st, 4, book.author.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st, 5, book.format.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 6, book.file_size);
-    sqlite3_bind_int64(st, 7, book.mtime);
-    sqlite3_bind_int64(st, 8, added);
+    sqlite3_bind_text(st, 6, cat.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 7, book.file_size);
+    sqlite3_bind_int64(st, 8, book.mtime);
+    sqlite3_bind_int64(st, 9, added);
 
     int rc = sqlite3_step(st);
     sqlite3_finalize(st);
@@ -174,7 +211,7 @@ bool Database::get_book_by_path(const std::string& path, BookRecord& out) const 
     if (!db_) return false;
     auto* db = static_cast<sqlite3*>(db_);
     const char* sql =
-        "SELECT id, path, content_hash, title, author, format, file_size, mtime, added_at "
+        "SELECT id, path, content_hash, title, author, format, category, file_size, mtime, added_at "
         "FROM books WHERE path = ?;";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
@@ -188,9 +225,10 @@ bool Database::get_book_by_path(const std::string& path, BookRecord& out) const 
         out.title = col_text(st, 3);
         out.author = col_text(st, 4);
         out.format = col_text(st, 5);
-        out.file_size = sqlite3_column_int64(st, 6);
-        out.mtime = sqlite3_column_int64(st, 7);
-        out.added_at = sqlite3_column_int64(st, 8);
+        out.category = col_text(st, 6);
+        out.file_size = sqlite3_column_int64(st, 7);
+        out.mtime = sqlite3_column_int64(st, 8);
+        out.added_at = sqlite3_column_int64(st, 9);
         found = true;
     }
     sqlite3_finalize(st);
@@ -202,7 +240,7 @@ std::vector<BookRecord> Database::list_books() const {
     if (!db_) return out;
     auto* db = static_cast<sqlite3*>(db_);
     const char* sql =
-        "SELECT b.id, b.path, b.content_hash, b.title, b.author, b.format, b.file_size, b.mtime, b.added_at "
+        "SELECT b.id, b.path, b.content_hash, b.title, b.author, b.format, b.category, b.file_size, b.mtime, b.added_at "
         "FROM books b LEFT JOIN reading_state r ON b.id = r.book_id "
         "ORDER BY COALESCE(r.last_read_at, 0) DESC, b.title ASC;";
     sqlite3_stmt* st = nullptr;
@@ -215,9 +253,59 @@ std::vector<BookRecord> Database::list_books() const {
         rec.title = col_text(st, 3);
         rec.author = col_text(st, 4);
         rec.format = col_text(st, 5);
-        rec.file_size = sqlite3_column_int64(st, 6);
-        rec.mtime = sqlite3_column_int64(st, 7);
-        rec.added_at = sqlite3_column_int64(st, 8);
+        rec.category = col_text(st, 6);
+        rec.file_size = sqlite3_column_int64(st, 7);
+        rec.mtime = sqlite3_column_int64(st, 8);
+        rec.added_at = sqlite3_column_int64(st, 9);
+        out.push_back(std::move(rec));
+    }
+    sqlite3_finalize(st);
+    return out;
+}
+
+std::vector<CategorySummary> Database::list_categories() const {
+    std::vector<CategorySummary> out;
+    if (!db_) return out;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql =
+        "SELECT CASE WHEN category = '' THEN 'Uncategorized' ELSE category END AS cat, COUNT(*) "
+        "FROM books GROUP BY cat ORDER BY LOWER(cat) ASC;";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return out;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        CategorySummary cs;
+        cs.name = col_text(st, 0);
+        cs.book_count = static_cast<std::size_t>(sqlite3_column_int64(st, 1));
+        out.push_back(std::move(cs));
+    }
+    sqlite3_finalize(st);
+    return out;
+}
+
+std::vector<BookRecord> Database::list_books_in_category(const std::string& category) const {
+    std::vector<BookRecord> out;
+    if (!db_) return out;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql =
+        "SELECT b.id, b.path, b.content_hash, b.title, b.author, b.format, b.category, b.file_size, b.mtime, b.added_at "
+        "FROM books b LEFT JOIN reading_state r ON b.id = r.book_id "
+        "WHERE (CASE WHEN b.category = '' THEN 'Uncategorized' ELSE b.category END) = ? "
+        "ORDER BY COALESCE(r.last_read_at, 0) DESC, LOWER(b.title) ASC;";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return out;
+    sqlite3_bind_text(st, 1, category.c_str(), -1, SQLITE_TRANSIENT);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        BookRecord rec;
+        rec.id = sqlite3_column_int64(st, 0);
+        rec.path = col_text(st, 1);
+        rec.content_hash = col_text(st, 2);
+        rec.title = col_text(st, 3);
+        rec.author = col_text(st, 4);
+        rec.format = col_text(st, 5);
+        rec.category = col_text(st, 6);
+        rec.file_size = sqlite3_column_int64(st, 7);
+        rec.mtime = sqlite3_column_int64(st, 8);
+        rec.added_at = sqlite3_column_int64(st, 9);
         out.push_back(std::move(rec));
     }
     sqlite3_finalize(st);
@@ -266,13 +354,14 @@ int Database::scan_library_dir(const std::string& root_dir) {
         rec.content_hash = make_quick_hash(path, fsize, mtime);
         rec.title = doc::stem_from_path(path);
         rec.format = ext;
+        rec.category = derive_category(root_dir, entry.path());
         rec.file_size = fsize;
         rec.mtime = mtime;
 
-        // Avoid re-parsing metadata if already indexed with same size & mtime.
+        // Avoid re-parsing metadata if already indexed with same size, mtime, and category.
         BookRecord existing;
         if (get_book_by_path(path, existing) && existing.file_size == fsize &&
-            existing.mtime == mtime) {
+            existing.mtime == mtime && existing.category == rec.category) {
             ++discovered;
             continue;
         }

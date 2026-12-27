@@ -89,6 +89,12 @@ if [ "${EXIT_CODE}" -eq 42 ]; then
     exit 0
 fi
 
+if [ "${EXIT_CODE}" -eq 43 ]; then
+    echo "Power off requested (exit 43)"
+    poweroff -f
+    exit 0
+fi
+
 # Restart stock Nickel UI using Plato/Kobo's proven startup sequence.
 cd /
 export LD_LIBRARY_PATH=/usr/local/Kobo

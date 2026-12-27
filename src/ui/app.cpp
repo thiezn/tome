@@ -52,7 +52,7 @@ bool App::init() {
 
     load_settings();
     db_.scan_library_dir(config_.library_dir);
-    books_ = db_.list_books();
+    refresh_library_lists();
     opds_catalogs_ = db_.list_opds_catalogs();
 
     if (!config_.initial_book.empty()) {
@@ -162,6 +162,15 @@ void App::save_current_book_state() {
     db_.save_reading_state(st);
 }
 
+void App::refresh_library_lists() {
+    categories_ = db_.list_categories();
+    if (current_category_.empty() || current_category_ == "__ALL__") {
+        books_ = db_.list_books();
+    } else {
+        books_ = db_.list_books_in_category(current_category_);
+    }
+}
+
 std::size_t App::chapter_page_count() const {
     if (!doc_) return 0;
     if (doc_->is_fixed_layout()) return doc_->fixed_page_count();
@@ -236,6 +245,72 @@ void App::toggle_touch_lock() {
     show_toast(gestures_.touch_locked() ? "Touch Locked" : "Touch Unlocked");
 }
 
+void App::render_sleep_screen(const std::string& headline, const std::string& subtitle) {
+    const int w = display_.width();
+    const int h = display_.height();
+    render::Canvas c(display_.framebuffer(), w, h);
+    c.fill(0x00FFFFFFu);
+
+    float hw = fonts_.measure_text(headline, render::FontFamily::Serif,
+                                   render::FontStyle::Bold, 64);
+    c.draw_text(static_cast<float>(w) * 0.5f - hw * 0.5f, static_cast<float>(h) * 0.45f,
+                headline, fonts_, render::FontFamily::Serif, render::FontStyle::Bold, 64,
+                0x00141414u);
+
+    float sw = fonts_.measure_text(subtitle, render::FontFamily::Sans,
+                                   render::FontStyle::Regular, 34);
+    c.draw_text(static_cast<float>(w) * 0.5f - sw * 0.5f, static_cast<float>(h) * 0.52f,
+                subtitle, fonts_, render::FontFamily::Sans, render::FontStyle::Regular, 34,
+                0x00555555u);
+
+    if (doc_ && !doc_->metadata().title.empty()) {
+        std::string t = doc_->metadata().title;
+        if (t.size() > 48) t = t.substr(0, 45) + "...";
+        float tw = fonts_.measure_text(t, render::FontFamily::Serif,
+                                       render::FontStyle::Italic, 32);
+        c.draw_text(static_cast<float>(w) * 0.5f - tw * 0.5f, static_cast<float>(h) * 0.60f,
+                    t, fonts_, render::FontFamily::Serif, render::FontStyle::Italic, 32,
+                    0x00444444u);
+    }
+
+    display_.flush_full(hal::RefreshMode::FullCleanup);
+}
+
+void App::toggle_standby() {
+    if (!sleeping_) {
+        save_current_book_state();
+        save_settings();
+        power_wifi_.force_wifi_off();
+        saved_brightness_ = frontlight_.brightness();
+        frontlight_.set_brightness(0);
+        sleeping_ = true;
+        render_sleep_screen("Sleeping", "Press power button to wake");
+
+        // Attempt hardware suspend-to-RAM when on battery (MT8113 skips while charging).
+        if (power_wifi_.suspend_to_ram()) {
+            // Resumed from hardware suspend: wake immediately.
+            sleeping_ = false;
+            frontlight_.set_brightness(saved_brightness_);
+            ignore_power_until_ms_ = last_now_ms_ + 600;
+            render();
+        }
+    } else {
+        sleeping_ = false;
+        frontlight_.set_brightness(saved_brightness_);
+        render();
+    }
+}
+
+void App::trigger_power_off() {
+    save_current_book_state();
+    save_settings();
+    power_wifi_.force_wifi_off();
+    frontlight_.set_brightness(0);
+    render_sleep_screen("Powered Off", "Hold power button to turn on");
+    power_wifi_.request_power_off();
+    running_ = false;
+}
+
 void App::step_brightness(int delta) {
     int val = frontlight_.step_brightness(delta);
     db_.set_setting("frontlight_brightness", std::to_string(val));
@@ -255,12 +330,30 @@ void App::show_toast(const std::string& text) {
 
 void App::handle_event(const hal::InputEvent& ev) {
     last_now_ms_ = ev.timestamp_ms > 0 ? ev.timestamp_ms : last_now_ms_;
+
+    // Debounce immediate power-button echo right after waking from hardware suspend.
+    if (ev.key == hal::KeyCode::Power && ev.timestamp_ms > 0 &&
+        ev.timestamp_ms < ignore_power_until_ms_) {
+        return;
+    }
+
     hal::UiAction act = gestures_.process(ev);
     if (act.suppressed_by_lock) return;
+
+    if (sleeping_ && act.type != hal::UiActionType::ToggleStandby &&
+        act.type != hal::UiActionType::PowerOff && act.type != hal::UiActionType::Quit) {
+        return;
+    }
 
     switch (act.type) {
         case hal::UiActionType::Quit:
             running_ = false;
+            return;
+        case hal::UiActionType::ToggleStandby:
+            toggle_standby();
+            return;
+        case hal::UiActionType::PowerOff:
+            trigger_power_off();
             return;
         case hal::UiActionType::ToggleDarkMode:
             toggle_dark_mode();
@@ -292,9 +385,10 @@ void App::handle_event(const hal::InputEvent& ev) {
             if (view_ == AppView::Reader) {
                 next_page();
                 render();
-            } else if (view_ == AppView::Library && !books_.empty()) {
+            } else if (view_ == AppView::Library) {
                 constexpr std::size_t kPerPage = 10;
-                std::size_t total_pages = (books_.size() + kPerPage - 1) / kPerPage;
+                std::size_t count = current_category_.empty() ? (categories_.size() + 1) : books_.size();
+                std::size_t total_pages = count == 0 ? 1 : (count + kPerPage - 1) / kPerPage;
                 if (library_page_ + 1 < total_pages) {
                     ++library_page_;
                     render();
@@ -315,14 +409,55 @@ void App::handle_event(const hal::InputEvent& ev) {
             const int h = display_.height();
             if (view_ == AppView::Library) {
                 // Top-right [Settings] button
-                if (act.y < 145 && act.x >= w - 300) {
+                if (act.y < 145 && act.x >= w - 290) {
                     set_view(AppView::Settings);
                     render();
                     return;
                 }
-                // Bottom [Prev] / [Next] pagination buttons
+                // Top-right [Folders] button when inside a category
+                if (!current_category_.empty() && act.y < 145 &&
+                    act.x >= w - 500 && act.x < w - 290) {
+                    current_category_.clear();
+                    library_page_ = 0;
+                    refresh_library_lists();
+                    render();
+                    return;
+                }
+                constexpr std::size_t kPerPage = 10;
+                if (current_category_.empty()) {
+                    // Folder category list + trailing "All Books" row
+                    std::size_t total_rows = categories_.size() + 1;
+                    std::size_t total_pages =
+                        total_rows == 0 ? 1 : (total_rows + kPerPage - 1) / kPerPage;
+                    if (act.y >= h - 140) {
+                        if (act.x < w / 2 && library_page_ > 0) {
+                            --library_page_;
+                            render();
+                        } else if (act.x >= w / 2 && library_page_ + 1 < total_pages) {
+                            ++library_page_;
+                            render();
+                        }
+                        return;
+                    }
+                    if (act.y >= 170) {
+                        int row = (act.y - 170) / 128;
+                        std::size_t idx = library_page_ * kPerPage +
+                                          static_cast<std::size_t>(std::max(0, row));
+                        if (row >= 0 && row < static_cast<int>(kPerPage) && idx < total_rows) {
+                            if (idx < categories_.size()) {
+                                current_category_ = categories_[idx].name;
+                            } else {
+                                current_category_ = "__ALL__";
+                            }
+                            library_page_ = 0;
+                            refresh_library_lists();
+                            render();
+                        }
+                    }
+                    return;
+                }
+                // Bottom [Prev] / [Next] pagination buttons inside a category
                 if (act.y >= h - 140) {
-                    constexpr std::size_t kPerPage = 10;
                     std::size_t total_pages =
                         books_.empty() ? 1 : (books_.size() + kPerPage - 1) / kPerPage;
                     if (act.x < w / 2 && library_page_ > 0) {
@@ -336,9 +471,9 @@ void App::handle_event(const hal::InputEvent& ev) {
                 }
                 // Book rows (10 per page)
                 if (!books_.empty() && act.y >= 170) {
-                    constexpr std::size_t kPerPage = 10;
                     int row = (act.y - 170) / 128;
-                    std::size_t idx = library_page_ * kPerPage + static_cast<std::size_t>(std::max(0, row));
+                    std::size_t idx = library_page_ * kPerPage +
+                                      static_cast<std::size_t>(std::max(0, row));
                     if (row >= 0 && row < static_cast<int>(kPerPage) && idx < books_.size()) {
                         open_book(books_[idx].path);
                         render();
@@ -503,28 +638,67 @@ void App::render_library() {
     const int h = display_.height();
     render::Canvas c(display_.framebuffer(), w, h);
     c.fill(0x00FFFFFFu);
-    c.draw_text(80, 108, "Tome Library", fonts_, render::FontFamily::Serif,
+
+    std::string heading = "Tome Library";
+    if (!current_category_.empty()) {
+        heading = (current_category_ == "__ALL__") ? "All Books" : current_category_;
+        if (heading.size() > 22) heading = heading.substr(0, 19) + "...";
+    }
+    c.draw_text(80, 108, heading, fonts_, render::FontFamily::Serif,
                 render::FontStyle::Bold, 54, 0x00141414u);
 
     // Top-right [Settings] button
-    hal::Rect settings_btn{w - 290, 48, 210, 74};
+    hal::Rect settings_btn{w - 270, 48, 190, 74};
     c.draw_rect(settings_btn, 0x00222222u, 2);
-    c.draw_text(static_cast<float>(settings_btn.x + 36), static_cast<float>(settings_btn.y + 49),
+    c.draw_text(static_cast<float>(settings_btn.x + 28), static_cast<float>(settings_btn.y + 49),
                 "Settings", fonts_, render::FontFamily::Sans, render::FontStyle::Regular, 34,
                 0x00141414u);
+
+    // Optional [Folders] button when viewing inside a category
+    if (!current_category_.empty()) {
+        hal::Rect folders_btn{w - 480, 48, 190, 74};
+        c.draw_rect(folders_btn, 0x00222222u, 2);
+        c.draw_text(static_cast<float>(folders_btn.x + 34), static_cast<float>(folders_btn.y + 49),
+                    "Folders", fonts_, render::FontFamily::Sans, render::FontStyle::Regular, 34,
+                    0x00141414u);
+    }
+
     c.draw_hline(80, 145, w - 160, 0x00333333u, 3);
 
     constexpr std::size_t kPerPage = 10;
-    std::size_t total_pages = books_.empty() ? 1 : (books_.size() + kPerPage - 1) / kPerPage;
+    std::size_t total_items = current_category_.empty() ? (categories_.size() + 1) : books_.size();
+    std::size_t total_pages = total_items == 0 ? 1 : (total_items + kPerPage - 1) / kPerPage;
     if (library_page_ >= total_pages) library_page_ = total_pages - 1;
 
-    if (books_.empty()) {
-        c.draw_text(80, 240, "No books found. Add EPUB/PDF/MD/TXT via USB or OPDS.",
+    std::size_t start = library_page_ * kPerPage;
+    std::size_t end = std::min(total_items, start + kPerPage);
+    int y = 175;
+
+    if (current_category_.empty()) {
+        // Folder category list + "All Books" row
+        for (std::size_t i = start; i < end; ++i) {
+            bool is_all = (i == categories_.size());
+            std::string label = is_all ? "All Books" : categories_[i].name;
+            std::size_t count = is_all ? books_.size() : categories_[i].book_count;
+            if (label.size() > 36) label = label.substr(0, 33) + "...";
+
+            c.draw_text(80, static_cast<float>(y + 52), label, fonts_, render::FontFamily::Serif,
+                        is_all ? render::FontStyle::Italic : render::FontStyle::Bold, 38,
+                        0x00141414u);
+            std::string badge = "[" + std::to_string(count) +
+                                (count == 1 ? " book]" : " books]");
+            float bw = fonts_.measure_text(badge, render::FontFamily::Mono,
+                                           render::FontStyle::Regular, 26);
+            c.draw_text(static_cast<float>(w - 80) - bw, static_cast<float>(y + 50), badge,
+                        fonts_, render::FontFamily::Mono, render::FontStyle::Regular, 26,
+                        0x00666666u);
+            c.draw_hline(80, y + 112, w - 160, 0x00CCCCCCu, 1);
+            y += 128;
+        }
+    } else if (books_.empty()) {
+        c.draw_text(80, 240, "No books in this folder.",
                     fonts_, render::FontFamily::Sans, render::FontStyle::Regular, 32, 0x00555555u);
     } else {
-        std::size_t start = library_page_ * kPerPage;
-        std::size_t end = std::min(books_.size(), start + kPerPage);
-        int y = 175;
         for (std::size_t i = start; i < end; ++i) {
             const auto& b = books_[i];
             std::string title = b.title;
@@ -557,7 +731,8 @@ void App::render_library() {
 
     std::string page_lbl = std::to_string(library_page_ + 1) + " / " +
                            std::to_string(total_pages) + "  (" +
-                           std::to_string(books_.size()) + " books)";
+                           std::to_string(current_category_.empty() ? categories_.size() : books_.size()) +
+                           (current_category_.empty() ? " folders)" : " books)");
     float pw = fonts_.measure_text(page_lbl, render::FontFamily::Sans,
                                    render::FontStyle::Regular, 28);
     c.draw_text(static_cast<float>(w) * 0.5f - pw * 0.5f, static_cast<float>(h - 62),
@@ -663,14 +838,20 @@ void App::render() {
 
 void App::tick(uint64_t now_ms) {
     last_now_ms_ = now_ms;
+    hal::UiAction t = gestures_.check_timers(now_ms);
+    if (t.type == hal::UiActionType::PowerOff) {
+        trigger_power_off();
+        return;
+    }
     power_wifi_.tick(now_ms);
 }
 
 int App::run() {
     render();
     hal::InputEvent ev;
-    while (running_ && !power_wifi_.should_exit_to_nickel() && !power_wifi_.should_reboot()) {
-        if (input_.poll_event(ev, 250)) {
+    while (running_ && !power_wifi_.should_exit_to_nickel() &&
+           !power_wifi_.should_reboot() && !power_wifi_.should_power_off()) {
+        if (input_.poll_event(ev, 200)) {
             handle_event(ev);
         }
         tick(monotonic_ms());
@@ -678,7 +859,9 @@ int App::run() {
     save_current_book_state();
     save_settings();
     power_wifi_.force_wifi_off();
-    return power_wifi_.should_reboot() ? 42 : 0;
+    if (power_wifi_.should_power_off()) return 43;
+    if (power_wifi_.should_reboot()) return 42;
+    return 0;
 }
 
 }  // namespace tome::ui
