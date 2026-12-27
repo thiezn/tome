@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Embed bundled font files into generated C++ source/header files."""
 
-from pathlib import Path
 import sys
-
+from pathlib import Path
 
 FONT_SPECS = [
     ("academico_regular", "Academico-Regular.otf", "Serif", "Regular"),
@@ -66,22 +65,14 @@ const EmbeddedFont* find_embedded_font(const char* family, const char* style);
             print(f"Missing font file: {path}", file=sys.stderr)
             return 2
         data = path.read_bytes()
-        arrays.append(
-            f"const uint8_t k_{symbol}[{len(data)}] = {{\n{format_bytes(data)}\n}};\n"
-        )
-        entries.append(
-            f'    {{"{symbol}", "{family}", "{style}", k_{symbol}, sizeof(k_{symbol})}},'
-        )
+        arrays.append(f"const uint8_t k_{symbol}[{len(data)}] = {{\n{format_bytes(data)}\n}};\n")
+        entries.append(f'    {{"{symbol}", "{family}", "{style}", k_{symbol}, sizeof(k_{symbol})}},')
 
     cpp_content = (
         '#include "embedded_fonts.hpp"\n\n'
         "#include <cstring>\n\n"
         "namespace tome::fonts {\n"
-        "namespace {\n\n"
-        + "\n".join(arrays)
-        + "\nconst EmbeddedFont k_fonts[] = {\n"
-        + "\n".join(entries)
-        + "\n};\n\n"
+        "namespace {\n\n" + "\n".join(arrays) + "\nconst EmbeddedFont k_fonts[] = {\n" + "\n".join(entries) + "\n};\n\n"
         "}  // namespace\n\n"
         "const EmbeddedFont* embedded_fonts(std::size_t& count) {\n"
         "    count = sizeof(k_fonts) / sizeof(k_fonts[0]);\n"
@@ -98,7 +89,7 @@ const EmbeddedFont* find_embedded_font(const char* family, const char* style);
         "    }\n"
         "    for (std::size_t i = 0; i < count; ++i) {\n"
         "        if (std::strcmp(all[i].family, family) == 0 &&\n"
-        "            std::strcmp(all[i].style, \"Regular\") == 0) {\n"
+        '            std::strcmp(all[i].style, "Regular") == 0) {\n'
         "            return &all[i];\n"
         "        }\n"
         "    }\n"
