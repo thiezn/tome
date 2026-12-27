@@ -86,6 +86,7 @@ public:
     bool init();
     bool poll_event(InputEvent& out, int timeout_ms) override;
     void rescan_devices() override;
+    void drain_events() override;
     void set_rotation(int degrees) override {
         int r = ((degrees % 360) + 360) % 360;
         rotation_ = (r == 90 || r == 180 || r == 270) ? r : 0;

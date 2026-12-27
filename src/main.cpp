@@ -384,8 +384,15 @@ int dump_screenshots(const std::string& out_dir_str) {
     app.render();
     display.save_ppm((out_dir / "21_usbms.ppm").string());
 
+    // 22. Busy / Progress Indicator over Library Books View
+    app.set_view(tome::ui::AppView::Library);
+    app.render();
+    app.show_busy_indicator("Opening book...", 45);
+    display.save_ppm((out_dir / "22_busy_indicator.ppm").string());
+    app.clear_busy_indicator();
+
     fs::remove_all(tmp_lib, ec);
-    std::cout << "Saved 21 screenshots to " << out_dir << "\n";
+    std::cout << "Saved 22 screenshots to " << out_dir << "\n";
     return 0;
 }
 
@@ -458,6 +465,7 @@ int main(int argc, char** argv) {
 
 #ifdef TOME_HAS_SDL2
     if (use_sim) {
+        cfg.post_busy_cooldown_ms = 250;
         tome::hal::mock::SdlSimulatorDisplay sim;
         if (!sim.init()) {
             std::cerr << "Failed to initialize SDL2 simulator\n";
@@ -478,6 +486,7 @@ int main(int argc, char** argv) {
 #endif
 
 #ifdef TOME_HAS_KOBO_HAL
+    cfg.post_busy_cooldown_ms = 250;
     tome::hal::kobo::KoboDisplay display;
     if (!display.init()) {
         std::cerr << "Failed to open Kobo framebuffer /dev/fb0\n";

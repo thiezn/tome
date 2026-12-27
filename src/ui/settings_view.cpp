@@ -623,14 +623,20 @@ void SettingsView::render_wifi_submenu(render::Canvas& c, const hal::Rect& body,
     int half_w = (inner_w - gap) / 2;
     draw_toggle_pill(c, fonts_, pal_, hits_, {body.x + pad_x, y, half_w, ctrl_h},
                      wifi_on ? "Wi-Fi: ON" : "Wi-Fi: OFF", wifi_on, scaled_px(scale, 24),
-                     [this]() {
+                     [this, wifi_on]() {
+                         if (cbs_.on_busy_begin) {
+                             cbs_.on_busy_begin(wifi_on ? "Disabling Wi-Fi..." : "Enabling Wi-Fi...");
+                         }
                          if (cbs_.on_toggle_wifi_quick) cbs_.on_toggle_wifi_quick();
                          refresh_wifi_list();
+                         if (cbs_.on_busy_end) cbs_.on_busy_end();
                      }, "wifi_power");
     draw_button(c, fonts_, pal_, hits_, {body.x + pad_x + half_w + gap, y, half_w, ctrl_h},
                 "Scan Networks", wifi_on ? ButtonStyle::Outline : ButtonStyle::Disabled,
                 scaled_px(scale, 24), [this]() {
+                    if (cbs_.on_busy_begin) cbs_.on_busy_begin("Scanning Wi-Fi...");
                     refresh_wifi_list();
+                    if (cbs_.on_busy_end) cbs_.on_busy_end();
                     toast("Wi-Fi scanned");
                 }, "wifi_scan");
     y += ctrl_h + gap;
@@ -724,14 +730,20 @@ void SettingsView::render_wifi_submenu(render::Canvas& c, const hal::Rect& body,
                                }
                                std::string psk;
                                if (db_.get_wifi_psk(r.ssid, psk)) {
-                                   if (power_wifi_.connect(r.ssid, psk)) {
+                                   if (cbs_.on_busy_begin) cbs_.on_busy_begin("Connecting to Wi-Fi...");
+                                   bool ok = power_wifi_.connect(r.ssid, psk);
+                                   if (cbs_.on_busy_end) cbs_.on_busy_end();
+                                   if (ok) {
                                        db_.save_wifi_network(r.ssid, psk);
                                        toast("Connected: " + r.ssid);
                                    }
                                    return;
                                }
                                if (!r.secured) {
-                                   if (power_wifi_.connect(r.ssid, "")) {
+                                   if (cbs_.on_busy_begin) cbs_.on_busy_begin("Connecting to Wi-Fi...");
+                                   bool ok = power_wifi_.connect(r.ssid, "");
+                                   if (cbs_.on_busy_end) cbs_.on_busy_end();
+                                   if (ok) {
                                        db_.save_wifi_network(r.ssid, "");
                                        toast("Connected: " + r.ssid);
                                    }
@@ -739,7 +751,12 @@ void SettingsView::render_wifi_submenu(render::Canvas& c, const hal::Rect& body,
                                }
                                keyboard_.show("Password for " + r.ssid, "", true,
                                               [this, ssid = r.ssid](const std::string& pass) {
-                                                  if (power_wifi_.connect(ssid, pass)) {
+                                                  if (cbs_.on_busy_begin) {
+                                                      cbs_.on_busy_begin("Connecting to Wi-Fi...");
+                                                  }
+                                                  bool ok = power_wifi_.connect(ssid, pass);
+                                                  if (cbs_.on_busy_end) cbs_.on_busy_end();
+                                                  if (ok) {
                                                       db_.save_wifi_network(ssid, pass);
                                                       toast("Connected: " + ssid);
                                                   } else {
@@ -779,14 +796,20 @@ void SettingsView::render_bluetooth_submenu(render::Canvas& c, const hal::Rect& 
     int half_w = (inner_w - gap) / 2;
     draw_toggle_pill(c, fonts_, pal_, hits_, {body.x + pad_x, y, half_w, ctrl_h},
                      bt_on ? "Bluetooth: ON" : "Bluetooth: OFF", bt_on, scaled_px(scale, 24),
-                     [this]() {
+                     [this, bt_on]() {
+                         if (cbs_.on_busy_begin) {
+                             cbs_.on_busy_begin(bt_on ? "Disabling Bluetooth..." : "Enabling Bluetooth...");
+                         }
                          if (cbs_.on_toggle_bt_quick) cbs_.on_toggle_bt_quick();
                          refresh_bt_list();
+                         if (cbs_.on_busy_end) cbs_.on_busy_end();
                      }, "bt_power");
     draw_button(c, fonts_, pal_, hits_, {body.x + pad_x + half_w + gap, y, half_w, ctrl_h},
                 "Scan Devices", bt_on ? ButtonStyle::Outline : ButtonStyle::Disabled,
                 scaled_px(scale, 24), [this]() {
+                    if (cbs_.on_busy_begin) cbs_.on_busy_begin("Scanning Bluetooth...");
                     refresh_bt_list();
+                    if (cbs_.on_busy_end) cbs_.on_busy_end();
                     toast("Bluetooth scanned");
                 }, "bt_scan");
     y += ctrl_h + gap;
@@ -848,13 +871,18 @@ void SettingsView::render_bluetooth_submenu(render::Canvas& c, const hal::Rect& 
                                return;
                            }
                            if (d.connected) {
+                               if (cbs_.on_busy_begin) cbs_.on_busy_begin("Disconnecting...");
                                bluetooth_.disconnect(d.mac);
+                               refresh_bt_list();
+                               if (cbs_.on_busy_end) cbs_.on_busy_end();
                                toast("Disconnected " + d.name);
                            } else {
+                               if (cbs_.on_busy_begin) cbs_.on_busy_begin("Pairing device...");
                                bluetooth_.pair_and_connect(d.mac);
+                               refresh_bt_list();
+                               if (cbs_.on_busy_end) cbs_.on_busy_end();
                                toast("Connected " + d.name);
                            }
-                           refresh_bt_list();
                        });
         y += card_h + gap;
     }
@@ -1064,9 +1092,11 @@ void SettingsView::render_book_sync_submenu(render::Canvas& c, const hal::Rect& 
     draw_button(c, fonts_, pal_, hits_, {body.x + pad_x, y, half_w, ctrl_h},
                 "Sync Now", ButtonStyle::Accent, scaled_px(scale, 26),
                 [this]() {
+                    if (cbs_.on_busy_begin) cbs_.on_busy_begin("Syncing books...");
                     state_.last_sync_status = "Synced just now";
                     if (cbs_.on_sync_now) cbs_.on_sync_now();
-                    else toast("Sync triggered");
+                    if (cbs_.on_busy_end) cbs_.on_busy_end();
+                    if (!cbs_.on_sync_now) toast("Sync triggered");
                 }, "sync_now");
     draw_button(c, fonts_, pal_, hits_, {body.x + pad_x + half_w + gap, y, half_w, ctrl_h},
                 "OPDS Catalogs", ButtonStyle::Outline, scaled_px(scale, 26),
@@ -1089,16 +1119,22 @@ void SettingsView::render_ssh_submenu(render::Canvas& c, const hal::Rect& body, 
     draw_toggle_pill(c, fonts_, pal_, hits_, {body.x + pad_x, y, inner_w, ctrl_h},
                      running ? "SSH Daemon: RUNNING" : "SSH Daemon: OFF",
                      running, scaled_px(scale, 26), [this, running]() {
+                         if (cbs_.on_busy_begin) {
+                             cbs_.on_busy_begin(running ? "Stopping SSH..." : "Starting SSH...");
+                         }
                          if (running) {
                              ssh_service_.stop();
                              power_wifi_.release_wifi();
+                             if (cbs_.on_busy_end) cbs_.on_busy_end();
                              toast("SSH stopped");
                          } else {
                              power_wifi_.acquire_wifi();
-                             if (ssh_service_.start()) {
+                             bool ok = ssh_service_.start();
+                             if (!ok) power_wifi_.release_wifi();
+                             if (cbs_.on_busy_end) cbs_.on_busy_end();
+                             if (ok) {
                                  toast("SSH running on :" + std::to_string(ssh_service_.port()));
                              } else {
-                                 power_wifi_.release_wifi();
                                  toast("SSH start failed");
                              }
                          }

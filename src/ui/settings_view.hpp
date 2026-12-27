@@ -67,6 +67,8 @@ struct SettingsCallbacks {
     std::function<void()> on_power_off;
     std::function<void()> on_settings_changed;
     std::function<void(const std::string& msg)> on_toast;
+    std::function<void(const std::string& msg)> on_busy_begin;
+    std::function<void()> on_busy_end;
     std::function<float()> get_font_size_pt;
     std::function<render::FontFamily()> get_font_family;
     std::function<std::string()> get_font_name;

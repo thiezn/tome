@@ -72,11 +72,15 @@ public:
 
     bool poll_event(InputEvent& out, int timeout_ms) override;
     void rescan_devices() override { ++rescan_count_; }
+    void drain_events() override;
     int rescan_count() const { return rescan_count_; }
+    int drain_count() const { return drain_count_; }
+    std::size_t queued_count() const { return queue_.size(); }
 
 private:
     std::deque<InputEvent> queue_;
     int rescan_count_ = 0;
+    int drain_count_ = 0;
 };
 
 class MockFrontlight : public FrontlightHAL {

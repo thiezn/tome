@@ -53,6 +53,12 @@ public:
     // Rescan /dev/input or hotplugged Bluetooth HID devices.
     virtual void rescan_devices() = 0;
 
+    // Discard any queued input events accumulated while the UI was busy/blocked.
+    virtual void drain_events() {
+        InputEvent junk;
+        while (poll_event(junk, 0)) {}
+    }
+
     virtual void set_rotation(int degrees) { (void)degrees; }
     virtual void set_fb_rotate(int fb_rotate) { (void)fb_rotate; }
 };

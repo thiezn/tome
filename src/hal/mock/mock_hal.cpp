@@ -166,6 +166,15 @@ bool MockInput::poll_event(InputEvent& out, int /*timeout_ms*/) {
     return true;
 }
 
+void MockInput::drain_events() {
+    ++drain_count_;
+    std::deque<InputEvent> kept;
+    for (const auto& ev : queue_) {
+        if (ev.type == InputEventType::Quit) kept.push_back(ev);
+    }
+    queue_.swap(kept);
+}
+
 void MockFrontlight::set_brightness(int pct) { brightness_ = std::clamp(pct, 0, 100); }
 
 void MockFrontlight::set_warmth(int pct) { warmth_ = std::clamp(pct, 0, 100); }

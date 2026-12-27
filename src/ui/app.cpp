@@ -17,6 +17,14 @@ uint64_t monotonic_ms() {
         duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
+struct BusyScope {
+    App& app;
+    BusyScope(App& a, const std::string& msg, int pct = -1) : app(a) {
+        app.show_busy_indicator(msg, pct);
+    }
+    ~BusyScope() { app.clear_busy_indicator(); }
+};
+
 }  // namespace
 
 App::App(hal::DisplayHAL& display, hal::InputHAL& input, hal::FrontlightHAL& frontlight,
@@ -107,6 +115,8 @@ void App::wire_settings_callbacks() {
     cbs.on_power_off = [this]() { trigger_power_off(); };
     cbs.on_settings_changed = [this]() { save_settings(); };
     cbs.on_toast = [this](const std::string& msg) { show_toast(msg); };
+    cbs.on_busy_begin = [this](const std::string& msg) { show_busy_indicator(msg); };
+    cbs.on_busy_end = [this]() { clear_busy_indicator(); };
     cbs.get_font_size_pt = [this]() { return layout_cfg_.font_size_pt; };
     cbs.get_font_family = [this]() { return layout_cfg_.body_font; };
     cbs.get_font_name = [this]() {
@@ -302,6 +312,7 @@ void App::save_settings() {
 }
 
 bool App::open_book(const std::string& path) {
+    BusyScope busy(*this, "Opening book...", 20);
     std::string err;
     auto loaded = doc::open_document(path, &err);
     if (!loaded) {
@@ -353,6 +364,7 @@ bool App::open_book(const std::string& path) {
         display_.set_dark_mode(st.dark_mode);
     }
 
+    update_busy_indicator("Paginating...", 70);
     repaginate_current_chapter();
     rebuild_chapter_page_counts();
     if (page_idx_ >= chapter_page_count()) {
@@ -528,6 +540,7 @@ std::string App::reader_status_bar_text() const {
 void App::set_font_size(float pt) {
     float clamped = std::clamp(pt, 8.0f, 36.0f);
     if (std::abs(layout_cfg_.font_size_pt - clamped) < 0.01f) return;
+    BusyScope busy(*this, "Updating layout...", 50);
     layout_cfg_.font_size_pt = clamped;
     repaginate_current_chapter();
     rebuild_chapter_page_counts();
@@ -537,6 +550,7 @@ void App::set_font_size(float pt) {
 }
 
 void App::set_font_family(render::FontFamily fam) {
+    BusyScope busy(*this, "Updating layout...", 50);
     layout_cfg_.body_font = fam;
     layout_cfg_.font_name = render::FontManager::family_name(fam);
     repaginate_current_chapter();
@@ -549,6 +563,7 @@ void App::set_font_family(render::FontFamily fam) {
 
 void App::set_font_name(const std::string& name) {
     if (name.empty() || !fonts_.has_family(name)) return;
+    BusyScope busy(*this, "Updating layout...", 50);
     layout_cfg_.font_name = name;
     if (name == "Serif") layout_cfg_.body_font = render::FontFamily::Serif;
     else if (name == "Sans") layout_cfg_.body_font = render::FontFamily::Sans;
@@ -567,6 +582,7 @@ void App::next_page() {
     if (page_idx_ + 1 < total) {
         ++page_idx_;
     } else if (!doc_->is_fixed_layout() && chapter_idx_ + 1 < doc_->chapter_count()) {
+        BusyScope busy(*this, "Loading chapter...");
         ++chapter_idx_;
         page_idx_ = 0;
         repaginate_current_chapter();
@@ -579,6 +595,7 @@ void App::prev_page() {
     if (page_idx_ > 0) {
         --page_idx_;
     } else if (!doc_->is_fixed_layout() && chapter_idx_ > 0) {
+        BusyScope busy(*this, "Loading chapter...");
         --chapter_idx_;
         repaginate_current_chapter();
         page_idx_ = chapter_page_count() > 0 ? chapter_page_count() - 1 : 0;
@@ -681,6 +698,7 @@ void App::apply_rotation(int deg) {
     if (viewport_changed) {
         page_cache_.clear();
         if (doc_) {
+            BusyScope busy(*this, "Updating layout...", 50);
             repaginate_current_chapter();
             rebuild_chapter_page_counts();
             page_idx_ = std::min(page_idx_,
@@ -815,8 +833,111 @@ void App::show_toast(const std::string& text) {
     toast_until_ms_ = last_now_ms_ + 2000;
 }
 
+void App::draw_busy_bar(render::Canvas& canvas) {
+    if (!busy_) return;
+    const int w = display_.width();
+    const int h = display_.height();
+    const int bar_h = 56;
+    const int bar_y = h - bar_h;
+    const uint32_t bg = 0x00141414u;
+    const uint32_t fg = 0x00FFFFFFu;
+    const uint32_t dim = 0x00555555u;
+
+    canvas.fill_rect({0, bar_y, w, bar_h}, bg);
+    canvas.draw_hline(0, bar_y, w, fg, 2);
+
+    const int font_px = 26;
+    const auto fm = fonts_.metrics(render::FontFamily::Sans, render::FontStyle::Regular, font_px);
+    const float baseline_y =
+        static_cast<float>(bar_y) + (static_cast<float>(bar_h) + fm.ascender * 0.72f) * 0.5f;
+    canvas.draw_text(28.0f, baseline_y, busy_text_.empty() ? "Working..." : busy_text_,
+                     fonts_, render::FontFamily::Sans, render::FontStyle::Regular, font_px, fg);
+
+    // Compact 8-segment progress bar on the right side of the status bar.
+    constexpr int kBlocks = 8;
+    const int block_w = 22;
+    const int block_h = 18;
+    const int block_gap = 6;
+    const int total_w = kBlocks * block_w + (kBlocks - 1) * block_gap;
+    const int start_x = w - 28 - total_w;
+    const int start_y = bar_y + (bar_h - block_h) / 2;
+
+    if (busy_progress_pct_ >= 0) {
+        int pct = std::clamp(busy_progress_pct_, 0, 100);
+        int filled = (pct * kBlocks + 50) / 100;
+        for (int i = 0; i < kBlocks; ++i) {
+            hal::Rect br{start_x + i * (block_w + block_gap), start_y, block_w, block_h};
+            canvas.fill_rect(br, i < filled ? fg : dim);
+            canvas.draw_rect(br, fg, 1);
+        }
+    } else {
+        for (int i = 0; i < kBlocks; ++i) {
+            hal::Rect br{start_x + i * (block_w + block_gap), start_y, block_w, block_h};
+            bool lit = (i % 2 == 0);
+            canvas.fill_rect(br, lit ? fg : dim);
+            canvas.draw_rect(br, fg, 1);
+        }
+    }
+}
+
+void App::show_busy_indicator(const std::string& message, int progress_pct) {
+    ++busy_depth_;
+    busy_ = true;
+    busy_text_ = message;
+    busy_progress_pct_ = progress_pct;
+
+    const int w = display_.width();
+    const int h = display_.height();
+    const int bar_h = 56;
+    render::Canvas c(display_.framebuffer(), w, h);
+    draw_busy_bar(c);
+    display_.flush({0, h - bar_h, w, bar_h}, hal::RefreshMode::StandardText);
+}
+
+void App::update_busy_indicator(const std::string& message, int progress_pct) {
+    if (!busy_) {
+        show_busy_indicator(message, progress_pct);
+        return;
+    }
+    busy_text_ = message;
+    busy_progress_pct_ = progress_pct;
+
+    const int w = display_.width();
+    const int h = display_.height();
+    const int bar_h = 56;
+    render::Canvas c(display_.framebuffer(), w, h);
+    draw_busy_bar(c);
+    display_.flush({0, h - bar_h, w, bar_h}, hal::RefreshMode::StandardText);
+}
+
+void App::clear_busy_indicator() {
+    if (busy_depth_ > 0) --busy_depth_;
+    if (busy_depth_ > 0) return;
+
+    busy_ = false;
+    busy_text_.clear();
+    busy_progress_pct_ = -1;
+
+    // Drop any touches or keys queued while the UI was blocked so nothing replays at once.
+    input_.drain_events();
+    gestures_.reset_state();
+    if (config_.post_busy_cooldown_ms > 0) {
+        ignore_touch_until_ms_ = monotonic_ms() + static_cast<uint64_t>(config_.post_busy_cooldown_ms);
+    }
+}
+
 void App::handle_event(const hal::InputEvent& ev) {
     last_now_ms_ = ev.timestamp_ms > 0 ? ev.timestamp_ms : last_now_ms_;
+
+    const bool is_touch_ev = (ev.type == hal::InputEventType::TouchDown ||
+                              ev.type == hal::InputEventType::TouchMove ||
+                              ev.type == hal::InputEventType::TouchUp);
+
+    // Block touchscreen input while a blocking operation is running or cooling down.
+    if (is_touch_ev && (busy_ || (ignore_touch_until_ms_ > 0 &&
+                                  monotonic_ms() < ignore_touch_until_ms_))) {
+        return;
+    }
 
     // Debounce immediate power-button echo right after waking from hardware suspend.
     if (ev.key == hal::KeyCode::Power && monotonic_ms() < ignore_power_until_ms_) {
@@ -843,6 +964,25 @@ void App::handle_event(const hal::InputEvent& ev) {
 
     hal::UiAction act = gestures_.process(ev);
     if (act.suppressed_by_lock) return;
+
+    // Defense-in-depth: corner hotspot actions triggered by touch are only valid in Reader view.
+    if (view_ != AppView::Reader && act.from_touch) {
+        switch (act.type) {
+            case hal::UiActionType::ToggleDarkMode:
+            case hal::UiActionType::ToggleTouchLock:
+            case hal::UiActionType::ToggleFrontlight:
+            case hal::UiActionType::BookmarkPage:
+            case hal::UiActionType::OpenToc:
+            case hal::UiActionType::ToggleWifi:
+            case hal::UiActionType::BrightnessUp:
+            case hal::UiActionType::BrightnessDown:
+            case hal::UiActionType::FullRefresh:
+            case hal::UiActionType::ToggleStatusBar:
+                return;
+            default:
+                break;
+        }
+    }
 
     if (sleeping_ && act.type != hal::UiActionType::ToggleStandby &&
         act.type != hal::UiActionType::PowerOff && act.type != hal::UiActionType::Quit) {

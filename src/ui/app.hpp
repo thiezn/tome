@@ -38,6 +38,7 @@ struct AppConfig {
     std::string initial_book;
     int full_refresh_interval = 8;
     int wifi_idle_timeout_sec = 60;
+    int post_busy_cooldown_ms = 0;
 };
 
 class App {
@@ -66,6 +67,11 @@ public:
     std::size_t chapter_page_count() const;
     bool is_touch_locked() const { return gestures_.touch_locked(); }
     bool is_sleeping() const { return sleeping_; }
+    bool is_busy() const { return busy_; }
+    const std::string& busy_text() const { return busy_text_; }
+    void show_busy_indicator(const std::string& message, int progress_pct = -1);
+    void update_busy_indicator(const std::string& message, int progress_pct = -1);
+    void clear_busy_indicator();
     bool is_status_bar_visible() const { return status_bar_visible_; }
     std::string reader_status_bar_text() const;
     const std::string& current_category() const { return current_category_; }
@@ -125,6 +131,7 @@ private:
     void render_toc();
     void render_usbms();
     void draw_toast(render::Canvas& canvas);
+    void draw_busy_bar(render::Canvas& canvas);
     void show_toast(const std::string& text);
     void prerender_neighbors();
     void render_page_into_buffer(std::size_t ch_idx, std::size_t pg_idx,
@@ -180,6 +187,11 @@ private:
 
     std::string toast_text_;
     uint64_t toast_until_ms_ = 0;
+    bool busy_ = false;
+    int busy_depth_ = 0;
+    std::string busy_text_;
+    int busy_progress_pct_ = -1;
+    uint64_t ignore_touch_until_ms_ = 0;
     uint64_t last_now_ms_ = 0;
     uint64_t ignore_power_until_ms_ = 0;
     int saved_brightness_ = 40;

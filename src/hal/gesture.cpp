@@ -204,8 +204,8 @@ UiAction GestureRecognizer::process(const InputEvent& ev) {
             const int up_corner = hit_test_corner(ev.x, ev.y);
 
             if (touch_locked_) {
-                // Allow deliberate long-press on the ToggleTouchLock corner to unlock.
-                if (down_corner_ >= 0 && down_corner_ == up_corner &&
+                // Allow deliberate long-press on the ToggleTouchLock corner to unlock (Reader view only).
+                if (!ui_mode_ && down_corner_ >= 0 && down_corner_ == up_corner &&
                     (cfg_.corners[static_cast<std::size_t>(down_corner_)] ==
                          CornerAction::ToggleTouchLock ||
                      cfg_.corner_holds[static_cast<std::size_t>(down_corner_)] ==
@@ -220,14 +220,9 @@ UiAction GestureRecognizer::process(const InputEvent& ev) {
                 return out;
             }
 
-            // Horizontal swipe takes precedence over tap zones.
-            if (std::abs(dx) >= cfg_.swipe_threshold && std::abs(dx) > std::abs(dy)) {
-                out.from_touch = true;
-                out.type = (dx < 0) ? UiActionType::NextPage : UiActionType::PrevPage;
-                return out;
-            }
-
             if (ui_mode_) {
+                // Non-reader UI views (Settings, Library, TOC, OPDS, USBMS) emit raw taps only:
+                // corner hotspots and reader page-turn swipes are strictly disabled.
                 out.from_touch = true;
                 out.x = ev.x;
                 out.y = ev.y;
@@ -235,7 +230,14 @@ UiAction GestureRecognizer::process(const InputEvent& ev) {
                 return out;
             }
 
-            // Corner hotspot tap or tap-and-hold.
+            // Horizontal swipe takes precedence over tap zones while reading.
+            if (std::abs(dx) >= cfg_.swipe_threshold && std::abs(dx) > std::abs(dy)) {
+                out.from_touch = true;
+                out.type = (dx < 0) ? UiActionType::NextPage : UiActionType::PrevPage;
+                return out;
+            }
+
+            // Corner hotspot tap or tap-and-hold (Reader view only).
             if (down_corner_ >= 0 && down_corner_ == up_corner) {
                 const auto idx = static_cast<std::size_t>(down_corner_);
                 if (duration >= static_cast<uint64_t>(cfg_.corner_hold_ms) &&

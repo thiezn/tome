@@ -1467,6 +1467,145 @@ void test_every_screen_refresh_and_layout() {
     }
 }
 
+void test_corner_taps_disabled_in_settings_and_busy_input_queue() {
+    fs::path dir = make_temp_dir("corner_busy");
+    fs::create_directories(dir / "Fiction");
+    fs::path book = dir / "Fiction" / "Novel.md";
+    {
+        std::ofstream(book) << "# Chapter 1\n\nSome text for testing corners and busy lock.\n";
+    }
+
+    tome::hal::mock::MockDisplay disp(1264, 1680, 300);
+    tome::hal::mock::MockInput input;
+    tome::hal::mock::MockFrontlight light;
+    tome::hal::mock::MockPowerWifi wifi;
+    tome::hal::mock::MockBluetooth bt;
+
+    tome::ui::AppConfig cfg;
+    cfg.library_dir = dir.string();
+    cfg.data_dir = (dir / "data").string();
+    cfg.initial_book = book.string();
+
+    tome::ui::App app(disp, input, light, wifi, bt, cfg);
+    CHECK(app.init());
+    app.render();
+
+    const int w = disp.width();
+    const int h = disp.height();
+
+    auto send_tap = [&](int x, int y, uint64_t t0, uint64_t dur = 40) {
+        input.push_tap(x, y, t0, dur);
+        tome::hal::InputEvent ev;
+        while (input.poll_event(ev, 0)) app.handle_event(ev);
+    };
+
+    // 1. In Reader view, bottom-right corner tap works (brightness +10%).
+    const int b0 = light.brightness();
+    send_tap(w - 20, h - 20, 100, 40);
+    CHECK(light.brightness() == std::min(100, b0 + 10));
+
+    // 2. In Settings (both overlay and full-screen), corner taps & holds MUST be disabled.
+    const bool dark0 = disp.dark_mode();
+    const bool lock0 = app.is_touch_locked();
+    const int b1 = light.brightness();
+    for (bool overlay : {true, false}) {
+        app.set_view(tome::ui::AppView::Settings);
+        app.settings_view().set_overlay_mode(overlay);
+        app.settings_view().open(tome::ui::SettingsTab::Display);
+        app.render();
+
+        // Short taps on all 4 corners
+        send_tap(20, 20, 300, 40);
+        send_tap(w - 20, 20, 400, 40);
+        send_tap(20, h - 20, 500, 40);
+        send_tap(w - 20, h - 20, 600, 40);
+
+        // Long holds (700 ms) on all 4 corners
+        send_tap(20, 20, 700, 700);
+        send_tap(w - 20, 20, 1500, 700);
+        send_tap(20, h - 20, 2300, 700);
+        send_tap(w - 20, h - 20, 3100, 700);
+
+        CHECK(disp.dark_mode() == dark0);
+        CHECK(app.is_touch_locked() == lock0);
+        CHECK(light.brightness() == b1);
+    }
+
+    // Horizontal swipe in Settings must NOT emit NextPage/PrevPage.
+    {
+        tome::hal::GestureConfig gc;
+        gc.width = w;
+        gc.height = h;
+        tome::hal::GestureRecognizer gr(gc);
+        gr.set_ui_mode(true);
+        gr.process({tome::hal::InputEventType::TouchDown, 900, 500, 0,
+                    tome::hal::KeyCode::Unknown, 0, 100});
+        auto sw = gr.process({tome::hal::InputEventType::TouchUp, 200, 500, 0,
+                              tome::hal::KeyCode::Unknown, 0, 220});
+        CHECK(sw.type == tome::hal::UiActionType::TapPoint);
+    }
+
+    // 3. Busy indicator renders dark bottom bar & blocks touch events.
+    app.set_view(tome::ui::AppView::Library);
+    app.render();
+    app.show_busy_indicator("Opening book...", 50);
+    CHECK(app.is_busy() == true);
+    CHECK(app.busy_text() == "Opening book...");
+    // Bottom bar pixels at y = h - 28 should be dark (0x00141414).
+    const uint32_t bar_px = disp.framebuffer()[static_cast<std::size_t>(h - 28) * w + 10] & 0x00FFFFFFu;
+    CHECK(bar_px == 0x00141414u);
+
+    // Direct touch events while busy MUST be ignored.
+    app.handle_event({tome::hal::InputEventType::TouchDown, w - 50, 80, 0,
+                      tome::hal::KeyCode::Unknown, 0, 4000});
+    app.handle_event({tome::hal::InputEventType::TouchUp, w - 50, 80, 0,
+                      tome::hal::KeyCode::Unknown, 0, 4040});
+    CHECK(app.current_view() == tome::ui::AppView::Library);
+
+    // Push 5 stray taps into MockInput queue while busy; clearing busy MUST drain all of them.
+    for (int i = 0; i < 5; ++i) {
+        input.push_tap(300, 220, 4100 + static_cast<uint64_t>(i * 100), 40);
+    }
+    CHECK(input.queued_count() == 10);
+    const int drains_before = input.drain_count();
+    app.clear_busy_indicator();
+    CHECK(app.is_busy() == false);
+    CHECK(input.drain_count() == drains_before + 1);
+    CHECK(input.queued_count() == 0);
+
+    // open_book() must also drain stale queued inputs accumulated during load.
+    input.push_tap(300, 220, 5000, 40);
+    const int drains_before_open = input.drain_count();
+    CHECK(app.open_book(book.string()));
+    CHECK(input.drain_count() > drains_before_open);
+    CHECK(input.queued_count() == 0);
+
+    // Post-busy cooldown drops an immediate touch right after clear_busy_indicator().
+    {
+        tome::hal::mock::MockDisplay d2(1264, 1680, 300);
+        tome::hal::mock::MockInput i2;
+        tome::hal::mock::MockFrontlight l2;
+        tome::hal::mock::MockPowerWifi w2;
+        tome::hal::mock::MockBluetooth b2;
+        tome::ui::AppConfig c2;
+        c2.library_dir = dir.string();
+        c2.data_dir = (dir / "data2").string();
+        c2.initial_book = book.string();
+        c2.post_busy_cooldown_ms = 200;
+        tome::ui::App app2(d2, i2, l2, w2, b2, c2);
+        CHECK(app2.init());
+        const int br0 = l2.brightness();
+        // Immediate tap right after init() -> open_book() cooldown should be dropped.
+        app2.handle_event({tome::hal::InputEventType::TouchDown, w - 20, h - 20, 0,
+                           tome::hal::KeyCode::Unknown, 0, 100});
+        app2.handle_event({tome::hal::InputEventType::TouchUp, w - 20, h - 20, 0,
+                           tome::hal::KeyCode::Unknown, 0, 140});
+        CHECK(l2.brightness() == br0);
+    }
+
+    fs::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -1486,6 +1625,8 @@ int main() {
     run_test("standby_resume_debounce_and_cleanup", test_standby_resume_debounce_and_cleanup);
     run_test("settings_hitboxes_all_tabs", test_settings_hitboxes_all_tabs);
     run_test("every_screen_refresh_and_layout", test_every_screen_refresh_and_layout);
+    run_test("corner_taps_disabled_in_settings_and_busy_input_queue",
+             test_corner_taps_disabled_in_settings_and_busy_input_queue);
 
     std::cout << "\nSummary: " << g_passed << " test groups passed, " << g_failed << " assertions failed.\n";
     return g_failed == 0 ? 0 : 1;

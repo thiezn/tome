@@ -171,6 +171,27 @@ KeyCode KoboInput::map_physical_key(uint16_t code) const {
     return map_kobo_physical_key(code, rotation_);
 }
 
+void KoboInput::drain_events() {
+    pending_events_.clear();
+    input_event ie{};
+    for (auto& d : devices_) {
+        if (d.fd >= 0) {
+            while (read(d.fd, &ie, sizeof(ie)) == static_cast<ssize_t>(sizeof(ie))) {
+            }
+        }
+        if (d.is_touch) {
+            d.touch_down = false;
+            d.pending_down = false;
+            d.pending_up = false;
+            d.pending_move = false;
+            d.saw_contact_in_frame = false;
+            d.saw_mt_sync = false;
+            d.saw_position_in_frame = false;
+            d.current_slot = 0;
+        }
+    }
+}
+
 bool KoboInput::poll_event(InputEvent& out, int timeout_ms) {
     if (!pending_events_.empty()) {
         out = pending_events_.front();
