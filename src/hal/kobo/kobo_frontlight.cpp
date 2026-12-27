@@ -32,6 +32,8 @@ bool KoboFrontlight::init() {
          "/sys/class/leds/lm3630a_led1b/max_brightness"},
     };
     const std::vector<std::pair<std::string, std::string>> warm_candidates = {
+        {"/sys/class/backlight/lm3630a_led/color",
+         ""},
         {"/sys/class/leds/aw99703-bl-warm/brightness",
          "/sys/class/leds/aw99703-bl-warm/max_brightness"},
         {"/sys/class/backlight/lm3630a_led1a/brightness",
@@ -44,7 +46,8 @@ bool KoboFrontlight::init() {
         if (file_exists(bp)) {
             bright_path_ = bp;
             bright_max_path_ = mp;
-            bright_max_ = read_sysfs_int(mp, 255);
+            bright_max_ = read_sysfs_int(mp, 100);
+            bright_direct_ = (bright_max_ == 100);
             break;
         }
     }
@@ -52,7 +55,14 @@ bool KoboFrontlight::init() {
         if (file_exists(wp)) {
             warm_path_ = wp;
             warm_max_path_ = mp;
-            warm_max_ = read_sysfs_int(mp, 255);
+            if (wp == "/sys/class/backlight/lm3630a_led/color") {
+                // Kobo Monza natural light mixer: 0 (warmest) .. 10 (coolest), inverted.
+                warm_max_ = 10;
+                warm_inverted_ = true;
+            } else {
+                warm_max_ = read_sysfs_int(mp, 255);
+                warm_inverted_ = false;
+            }
             break;
         }
     }
@@ -78,14 +88,19 @@ int KoboFrontlight::read_sysfs_int(const std::string& path, int fallback) {
 
 void KoboFrontlight::set_brightness(int pct) {
     brightness_ = std::clamp(pct, 0, 100);
-    int pwm = perceptual_pwm(brightness_, bright_max_);
+    int pwm = bright_direct_ ? brightness_ : perceptual_pwm(brightness_, bright_max_);
     write_sysfs_int(bright_path_, pwm);
 }
 
 void KoboFrontlight::set_warmth(int pct) {
     warmth_ = std::clamp(pct, 0, 100);
-    int pwm = perceptual_pwm(warmth_, warm_max_);
-    write_sysfs_int(warm_path_, pwm);
+    if (warm_inverted_) {
+        int val = warm_max_ - (warmth_ * warm_max_ + 50) / 100;
+        write_sysfs_int(warm_path_, std::clamp(val, 0, warm_max_));
+    } else {
+        int pwm = perceptual_pwm(warmth_, warm_max_);
+        write_sysfs_int(warm_path_, pwm);
+    }
 }
 
 }  // namespace tome::hal::kobo

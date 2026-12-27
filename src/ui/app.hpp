@@ -53,7 +53,10 @@ public:
 
     // Inspection helpers for offline tests and screenshot generation
     AppView current_view() const { return view_; }
-    void set_view(AppView v) { view_ = v; }
+    void set_view(AppView v) {
+        view_ = v;
+        gestures_.set_ui_mode(view_ != AppView::Reader);
+    }
     std::size_t current_chapter() const { return chapter_idx_; }
     std::size_t current_page() const { return page_idx_; }
     std::size_t chapter_page_count() const;
@@ -104,6 +107,7 @@ private:
     net::OpdsClient opds_;
 
     AppView view_ = AppView::Library;
+    std::size_t library_page_ = 0;
     std::vector<library::BookRecord> books_;
     std::vector<library::OpdsCatalogRecord> opds_catalogs_;
     std::unique_ptr<doc::Document> doc_;

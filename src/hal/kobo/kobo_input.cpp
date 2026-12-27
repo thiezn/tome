@@ -131,10 +131,14 @@ void KoboInput::rescan_devices() {
 
 void KoboInput::transform_touch(int raw_x, int raw_y, const InputDevice& dev,
                                 int& out_x, int& out_y) const {
+    // Kobo Libra Colour (KoboMonza): touch_switch_xy = true, touch_mirrored_y = true.
     const int rx_span = std::max(1, dev.max_x - dev.min_x);
     const int ry_span = std::max(1, dev.max_y - dev.min_y);
-    int nx = std::clamp(((raw_x - dev.min_x) * width_) / rx_span, 0, width_ - 1);
-    int ny = std::clamp(((raw_y - dev.min_y) * height_) / ry_span, 0, height_ - 1);
+    int scaled_x = std::clamp(((raw_x - dev.min_x) * height_) / rx_span, 0, height_ - 1);
+    int scaled_y = std::clamp(((raw_y - dev.min_y) * width_) / ry_span, 0, width_ - 1);
+
+    int nx = scaled_y;
+    int ny = (height_ - 1) - scaled_x;
 
     switch (rotation_) {
         case 90:
@@ -158,11 +162,11 @@ void KoboInput::transform_touch(int raw_x, int raw_y, const InputDevice& dev,
 
 KeyCode KoboInput::map_physical_key(uint16_t code) const {
     switch (code) {
-        case KEY_F23: /* 193: Kobo Libra page-turn button (forward/bottom) */
+        case KEY_F24: /* 194: Kobo Libra Colour bottom button (RPgFwd / Next) */
         case KEY_PAGEDOWN:
         case KEY_RIGHT:
             return KeyCode::PageNext;
-        case KEY_F24: /* 194: Kobo Libra page-turn button (back/top) */
+        case KEY_F23: /* 193: Kobo Libra Colour top button (RPgBack / Prev) */
         case KEY_PAGEUP:
         case KEY_LEFT:
             return KeyCode::PagePrev;

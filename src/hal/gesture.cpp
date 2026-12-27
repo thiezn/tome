@@ -158,6 +158,14 @@ UiAction GestureRecognizer::process(const InputEvent& ev) {
                 return out;
             }
 
+            if (ui_mode_) {
+                out.from_touch = true;
+                out.x = ev.x;
+                out.y = ev.y;
+                out.type = UiActionType::TapPoint;
+                return out;
+            }
+
             // Corner hotspot tap.
             if (down_corner_ >= 0 && down_corner_ == up_corner) {
                 return action_for_corner(cfg_.corners[static_cast<std::size_t>(down_corner_)]);

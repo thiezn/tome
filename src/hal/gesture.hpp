@@ -74,6 +74,11 @@ public:
     bool touch_locked() const { return touch_locked_; }
     void set_touch_locked(bool locked) { touch_locked_ = locked; }
 
+    // When ui_mode is true (Library / Settings / OPDS), taps emit TapPoint directly
+    // instead of reader tap zones or corner hotspots.
+    bool ui_mode() const { return ui_mode_; }
+    void set_ui_mode(bool on) { ui_mode_ = on; }
+
     void set_corner_action(CornerSlot slot, CornerAction action);
     CornerAction corner_action(CornerSlot slot) const;
 
@@ -91,6 +96,7 @@ private:
 
     GestureConfig cfg_;
     bool touch_locked_ = false;
+    bool ui_mode_ = false;
     bool touch_active_ = false;
     int down_x_ = 0;
     int down_y_ = 0;

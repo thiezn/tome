@@ -50,6 +50,9 @@ private:
     std::size_t fb_size_ = 0;
     uint32_t line_length_ = 0;
     uint32_t bpp_ = 32;
+    uint32_t yoffset_ = 0;
+    bool is_hwtcon_ = false;
+    bool ioctl_error_logged_ = false;
     int width_ = kKoboLibraColourWidth;
     int height_ = kKoboLibraColourHeight;
     int dpi_ = kKoboLibraColourDpi;
@@ -123,6 +126,8 @@ private:
     std::string warm_max_path_;
     int bright_max_ = 255;
     int warm_max_ = 255;
+    bool bright_direct_ = false;
+    bool warm_inverted_ = false;
     int brightness_ = 35;
     int warmth_ = 20;
 };

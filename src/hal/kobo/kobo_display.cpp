@@ -9,12 +9,44 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
 
 namespace tome::hal::kobo {
 namespace {
 
-// Minimal MXCFB / Kobo E Ink ioctl definitions (compatible with Kobo MT8113 kernels).
+// MediaTek MT8113 (Kobo Libra Colour / Monza, Clara Colour, Clara BW) hwtcon ioctl definitions.
+struct hwtcon_rect {
+    uint32_t top;
+    uint32_t left;
+    uint32_t width;
+    uint32_t height;
+};
+
+struct hwtcon_update_marker_data {
+    uint32_t update_marker;
+    uint32_t collision_test;
+};
+
+struct hwtcon_update_data {
+    struct hwtcon_rect update_region;
+    uint32_t waveform_mode;
+    uint32_t update_mode;
+    uint32_t update_marker;
+    unsigned int flags;
+    int dither_mode;
+};
+
+static_assert(sizeof(hwtcon_update_data) == 36, "hwtcon_update_data must be 36 bytes");
+static_assert(sizeof(hwtcon_update_marker_data) == 8, "hwtcon_update_marker_data must be 8 bytes");
+
+constexpr unsigned long kHwtconSendUpdate = _IOW('F', 0x2E, struct hwtcon_update_data);
+constexpr unsigned long kHwtconWaitForUpdateComplete =
+    _IOWR('F', 0x2F, struct hwtcon_update_marker_data);
+
+// Legacy NXP/Freescale MXCFB ioctl definitions (fallback for non-MTK Kobos).
 struct mxcfb_rect {
     uint32_t top;
     uint32_t left;
@@ -46,6 +78,7 @@ constexpr uint32_t kWaveformAuto = 257;
 constexpr uint32_t kWaveformDu = 1;
 constexpr uint32_t kWaveformGc16 = 2;
 constexpr uint32_t kWaveformGl16 = 3;
+constexpr uint32_t kWaveformGlr16 = 4;
 constexpr uint32_t kUpdateModePartial = 0;
 constexpr uint32_t kUpdateModeFull = 1;
 constexpr int kTempUseAmbient = 0x1000;
@@ -66,12 +99,17 @@ KoboDisplay::~KoboDisplay() {
 
 bool KoboDisplay::init() {
     fd_ = open(fb_path_.c_str(), O_RDWR | O_CLOEXEC);
-    if (fd_ < 0) return false;
+    if (fd_ < 0) {
+        std::fprintf(stderr, "[KoboDisplay] open(%s) failed: %s\n",
+                     fb_path_.c_str(), std::strerror(errno));
+        return false;
+    }
 
     fb_var_screeninfo vinfo{};
     fb_fix_screeninfo finfo{};
     if (ioctl(fd_, FBIOGET_VSCREENINFO, &vinfo) < 0 ||
         ioctl(fd_, FBIOGET_FSCREENINFO, &finfo) < 0) {
+        std::fprintf(stderr, "[KoboDisplay] FBIOGET_* failed: %s\n", std::strerror(errno));
         close(fd_);
         fd_ = -1;
         return false;
@@ -82,10 +120,33 @@ bool KoboDisplay::init() {
     bpp_ = vinfo.bits_per_pixel;
     line_length_ = finfo.line_length;
     fb_size_ = finfo.smem_len;
+    is_hwtcon_ = (std::strstr(finfo.id, "hwtcon") != nullptr);
+
+    // Use active visible framebuffer slice if valid.
+    if ((static_cast<std::size_t>(vinfo.yoffset) + static_cast<std::size_t>(height_)) *
+            line_length_ <= fb_size_) {
+        yoffset_ = vinfo.yoffset;
+    } else {
+        yoffset_ = 0;
+    }
+
+    std::fprintf(stderr,
+                 "[KoboDisplay] id='%s' %dx%d bpp=%u line_length=%u smem_len=%zu yoffset=%u hwtcon=%d\n",
+                 finfo.id, width_, height_, bpp_, line_length_, fb_size_, yoffset_,
+                 is_hwtcon_ ? 1 : 0);
+
+    if (is_hwtcon_) {
+        // Ensure MT8113 EPD power rail (fiti) is enabled.
+        std::ofstream cmd("/proc/hwtcon/cmd");
+        if (cmd) {
+            cmd << "fiti_power 1\n";
+        }
+    }
 
     fb_map_ = static_cast<uint8_t*>(
         mmap(nullptr, fb_size_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0));
     if (fb_map_ == MAP_FAILED) {
+        std::fprintf(stderr, "[KoboDisplay] mmap failed: %s\n", std::strerror(errno));
         fb_map_ = nullptr;
         close(fd_);
         fd_ = -1;
@@ -114,7 +175,8 @@ void KoboDisplay::blit_region_to_fb(const Rect& r) {
 
     for (int y = r.y; y < r.y + r.h; ++y) {
         const uint32_t* src_row = canvas_.data() + static_cast<std::size_t>(y) * width_;
-        uint8_t* dst_row = fb_map_ + static_cast<std::size_t>(y) * line_length_;
+        uint8_t* dst_row =
+            fb_map_ + (static_cast<std::size_t>(yoffset_) + static_cast<std::size_t>(y)) * line_length_;
 
         if (bpp_ == 32) {
             uint32_t* dst = reinterpret_cast<uint32_t*>(dst_row);
@@ -149,6 +211,49 @@ void KoboDisplay::blit_region_to_fb(const Rect& r) {
 void KoboDisplay::send_epd_update(const Rect& r, RefreshMode mode) {
     if (fd_ < 0) return;
 
+    if (is_hwtcon_) {
+        hwtcon_update_data upd{};
+        upd.update_region.left = static_cast<uint32_t>(r.x);
+        upd.update_region.top = static_cast<uint32_t>(r.y);
+        upd.update_region.width = static_cast<uint32_t>(r.w);
+        upd.update_region.height = static_cast<uint32_t>(r.h);
+        upd.update_marker = update_marker_++;
+        upd.flags = 0;
+        upd.dither_mode = 0;
+
+        switch (mode) {
+            case RefreshMode::FastMono:
+                upd.waveform_mode = kWaveformDu;
+                upd.update_mode = kUpdateModePartial;
+                break;
+            case RefreshMode::StandardText:
+                upd.waveform_mode = kWaveformGlr16;
+                upd.update_mode = kUpdateModePartial;
+                break;
+            case RefreshMode::FullCleanup:
+                upd.waveform_mode = kWaveformGc16;
+                upd.update_mode = kUpdateModeFull;
+                break;
+        }
+
+        if (ioctl(fd_, kHwtconSendUpdate, &upd) < 0) {
+            int first_err = errno;
+            upd.waveform_mode = kWaveformAuto;
+            if (ioctl(fd_, kHwtconSendUpdate, &upd) < 0 && !ioctl_error_logged_) {
+                ioctl_error_logged_ = true;
+                std::fprintf(stderr,
+                             "[KoboDisplay] HWTCON_SEND_UPDATE failed (first=%s, auto=%s)\n",
+                             std::strerror(first_err), std::strerror(errno));
+            }
+        } else if (mode == RefreshMode::FullCleanup) {
+            hwtcon_update_marker_data mdata{};
+            mdata.update_marker = upd.update_marker;
+            mdata.collision_test = 0;
+            (void)ioctl(fd_, kHwtconWaitForUpdateComplete, &mdata);
+        }
+        return;
+    }
+
     mxcfb_update_data upd{};
     upd.update_region.left = static_cast<uint32_t>(r.x);
     upd.update_region.top = static_cast<uint32_t>(r.y);
@@ -173,9 +278,14 @@ void KoboDisplay::send_epd_update(const Rect& r, RefreshMode mode) {
     }
 
     if (ioctl(fd_, kMxcfbSendUpdate, &upd) < 0) {
-        // Fallback for MTK/Kobo drivers expecting AUTO waveform.
+        int first_err = errno;
         upd.waveform_mode = kWaveformAuto;
-        (void)ioctl(fd_, kMxcfbSendUpdate, &upd);
+        if (ioctl(fd_, kMxcfbSendUpdate, &upd) < 0 && !ioctl_error_logged_) {
+            ioctl_error_logged_ = true;
+            std::fprintf(stderr,
+                         "[KoboDisplay] MXCFB_SEND_UPDATE failed (first=%s, auto=%s)\n",
+                         std::strerror(first_err), std::strerror(errno));
+        }
     } else if (mode == RefreshMode::FullCleanup) {
         uint32_t marker = upd.update_marker;
         (void)ioctl(fd_, kMxcfbWaitForUpdateComplete, &marker);

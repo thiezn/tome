@@ -60,6 +60,7 @@ bool App::init() {
             view_ = AppView::Reader;
         }
     }
+    gestures_.set_ui_mode(view_ != AppView::Reader);
     return true;
 }
 
@@ -142,6 +143,7 @@ bool App::open_book(const std::string& path) {
         page_idx_ = chapter_page_count() > 0 ? chapter_page_count() - 1 : 0;
     }
     view_ = AppView::Reader;
+    gestures_.set_ui_mode(false);
     return true;
 }
 
@@ -283,29 +285,131 @@ void App::handle_event(const hal::InputEvent& ev) {
             if (view_ == AppView::Reader) view_ = AppView::Settings;
             else if (doc_) view_ = AppView::Reader;
             else view_ = AppView::Library;
+            gestures_.set_ui_mode(view_ != AppView::Reader);
             render();
             return;
         case hal::UiActionType::NextPage:
             if (view_ == AppView::Reader) {
                 next_page();
                 render();
+            } else if (view_ == AppView::Library && !books_.empty()) {
+                constexpr std::size_t kPerPage = 10;
+                std::size_t total_pages = (books_.size() + kPerPage - 1) / kPerPage;
+                if (library_page_ + 1 < total_pages) {
+                    ++library_page_;
+                    render();
+                }
             }
             return;
         case hal::UiActionType::PrevPage:
             if (view_ == AppView::Reader) {
                 prev_page();
                 render();
+            } else if (view_ == AppView::Library && library_page_ > 0) {
+                --library_page_;
+                render();
             }
             return;
-        case hal::UiActionType::TapPoint:
-            if (view_ == AppView::Library && !books_.empty()) {
-                int row = (act.y - 180) / 110;
-                if (row >= 0 && static_cast<std::size_t>(row) < books_.size()) {
-                    open_book(books_[static_cast<std::size_t>(row)].path);
+        case hal::UiActionType::TapPoint: {
+            const int w = display_.width();
+            const int h = display_.height();
+            if (view_ == AppView::Library) {
+                // Top-right [Settings] button
+                if (act.y < 145 && act.x >= w - 300) {
+                    set_view(AppView::Settings);
+                    render();
+                    return;
+                }
+                // Bottom [Prev] / [Next] pagination buttons
+                if (act.y >= h - 140) {
+                    constexpr std::size_t kPerPage = 10;
+                    std::size_t total_pages =
+                        books_.empty() ? 1 : (books_.size() + kPerPage - 1) / kPerPage;
+                    if (act.x < w / 2 && library_page_ > 0) {
+                        --library_page_;
+                        render();
+                    } else if (act.x >= w / 2 && library_page_ + 1 < total_pages) {
+                        ++library_page_;
+                        render();
+                    }
+                    return;
+                }
+                // Book rows (10 per page)
+                if (!books_.empty() && act.y >= 170) {
+                    constexpr std::size_t kPerPage = 10;
+                    int row = (act.y - 170) / 128;
+                    std::size_t idx = library_page_ * kPerPage + static_cast<std::size_t>(std::max(0, row));
+                    if (row >= 0 && row < static_cast<int>(kPerPage) && idx < books_.size()) {
+                        open_book(books_[idx].path);
+                        render();
+                    }
+                }
+                return;
+            }
+            if (view_ == AppView::Settings) {
+                // Top-right [Back] button
+                if (act.y < 145 && act.x >= w - 280) {
+                    set_view(doc_ ? AppView::Reader : AppView::Library);
+                    render();
+                    return;
+                }
+                if (act.y >= 175) {
+                    int row = (act.y - 175) / 110;
+                    switch (row) {
+                        case 0:
+                            set_view(AppView::Library);
+                            break;
+                        case 1:
+                            set_view(AppView::Opds);
+                            break;
+                        case 2:
+                            toggle_dark_mode();
+                            break;
+                        case 3:
+                            toggle_touch_lock();
+                            break;
+                        case 4:
+                            step_brightness(act.x < w / 2 ? -10 : +10);
+                            break;
+                        case 5:
+                            step_warmth(act.x < w / 2 ? -10 : +10);
+                            break;
+                        case 6:
+                            set_font_size(layout_cfg_.font_size_pt + (act.x < w / 2 ? -2.0f : +2.0f));
+                            break;
+                        case 7: {
+                            int next_fam = (static_cast<int>(layout_cfg_.body_font) + 1) % 3;
+                            set_font_family(static_cast<render::FontFamily>(next_fam));
+                            break;
+                        }
+                        case 8:
+                            display_.flush_full(hal::RefreshMode::FullCleanup);
+                            show_toast("Refreshed");
+                            break;
+                        case 9:
+                            power_wifi_.request_exit_to_nickel();
+                            running_ = false;
+                            return;
+                        case 10:
+                            power_wifi_.request_reboot();
+                            running_ = false;
+                            return;
+                        default:
+                            break;
+                    }
                     render();
                 }
+                return;
+            }
+            if (view_ == AppView::Opds) {
+                if (act.y < 145 && act.x >= w - 280) {
+                    set_view(AppView::Settings);
+                    render();
+                }
+                return;
             }
             return;
+        }
         case hal::UiActionType::None:
             break;
     }
@@ -395,70 +499,139 @@ void App::render_reader() {
 }
 
 void App::render_library() {
-    render::Canvas c(display_.framebuffer(), display_.width(), display_.height());
+    const int w = display_.width();
+    const int h = display_.height();
+    render::Canvas c(display_.framebuffer(), w, h);
     c.fill(0x00FFFFFFu);
-    c.draw_text(80, 110, "Tome Library", fonts_, render::FontFamily::Serif,
-                render::FontStyle::Bold, 56, 0x00141414u);
-    c.draw_hline(80, 140, display_.width() - 160, 0x00333333u, 3);
+    c.draw_text(80, 108, "Tome Library", fonts_, render::FontFamily::Serif,
+                render::FontStyle::Bold, 54, 0x00141414u);
 
-    int y = 210;
+    // Top-right [Settings] button
+    hal::Rect settings_btn{w - 290, 48, 210, 74};
+    c.draw_rect(settings_btn, 0x00222222u, 2);
+    c.draw_text(static_cast<float>(settings_btn.x + 36), static_cast<float>(settings_btn.y + 49),
+                "Settings", fonts_, render::FontFamily::Sans, render::FontStyle::Regular, 34,
+                0x00141414u);
+    c.draw_hline(80, 145, w - 160, 0x00333333u, 3);
+
+    constexpr std::size_t kPerPage = 10;
+    std::size_t total_pages = books_.empty() ? 1 : (books_.size() + kPerPage - 1) / kPerPage;
+    if (library_page_ >= total_pages) library_page_ = total_pages - 1;
+
     if (books_.empty()) {
-        c.draw_text(80, static_cast<float>(y), "No books found. Add EPUB/PDF/MD/TXT via USB or OPDS.",
+        c.draw_text(80, 240, "No books found. Add EPUB/PDF/MD/TXT via USB or OPDS.",
                     fonts_, render::FontFamily::Sans, render::FontStyle::Regular, 32, 0x00555555u);
     } else {
-        for (std::size_t i = 0; i < books_.size() && i < 12; ++i) {
+        std::size_t start = library_page_ * kPerPage;
+        std::size_t end = std::min(books_.size(), start + kPerPage);
+        int y = 175;
+        for (std::size_t i = start; i < end; ++i) {
             const auto& b = books_[i];
-            std::string label = b.title + " [" + b.format + "]";
-            c.draw_text(80, static_cast<float>(y), label, fonts_, render::FontFamily::Serif,
-                        render::FontStyle::Regular, 36, 0x00141414u);
-            c.draw_hline(80, y + 32, display_.width() - 160, 0x00CCCCCCu, 1);
-            y += 110;
+            std::string title = b.title;
+            if (title.size() > 42) title = title.substr(0, 39) + "...";
+            c.draw_text(80, static_cast<float>(y + 52), title, fonts_, render::FontFamily::Serif,
+                        render::FontStyle::Regular, 35, 0x00141414u);
+            std::string badge = "[" + b.format + "]";
+            float bw = fonts_.measure_text(badge, render::FontFamily::Mono,
+                                           render::FontStyle::Regular, 26);
+            c.draw_text(static_cast<float>(w - 80) - bw, static_cast<float>(y + 50), badge,
+                        fonts_, render::FontFamily::Mono, render::FontStyle::Regular, 26,
+                        0x00666666u);
+            c.draw_hline(80, y + 112, w - 160, 0x00CCCCCCu, 1);
+            y += 128;
         }
     }
+
+    // Bottom pagination bar
+    c.draw_hline(80, h - 135, w - 160, 0x00333333u, 2);
+    hal::Rect prev_btn{80, h - 110, 200, 74};
+    hal::Rect next_btn{w - 280, h - 110, 200, 74};
+    c.draw_rect(prev_btn, library_page_ > 0 ? 0x00222222u : 0x00BBBBBBu, 2);
+    c.draw_text(static_cast<float>(prev_btn.x + 62), static_cast<float>(prev_btn.y + 49),
+                "Prev", fonts_, render::FontFamily::Sans, render::FontStyle::Regular, 32,
+                library_page_ > 0 ? 0x00141414u : 0x00999999u);
+    c.draw_rect(next_btn, (library_page_ + 1 < total_pages) ? 0x00222222u : 0x00BBBBBBu, 2);
+    c.draw_text(static_cast<float>(next_btn.x + 62), static_cast<float>(next_btn.y + 49),
+                "Next", fonts_, render::FontFamily::Sans, render::FontStyle::Regular, 32,
+                (library_page_ + 1 < total_pages) ? 0x00141414u : 0x00999999u);
+
+    std::string page_lbl = std::to_string(library_page_ + 1) + " / " +
+                           std::to_string(total_pages) + "  (" +
+                           std::to_string(books_.size()) + " books)";
+    float pw = fonts_.measure_text(page_lbl, render::FontFamily::Sans,
+                                   render::FontStyle::Regular, 28);
+    c.draw_text(static_cast<float>(w) * 0.5f - pw * 0.5f, static_cast<float>(h - 62),
+                page_lbl, fonts_, render::FontFamily::Sans, render::FontStyle::Regular, 28,
+                0x00555555u);
+
     draw_toast(c);
     display_.flush_full(hal::RefreshMode::StandardText);
 }
 
 void App::render_settings() {
-    render::Canvas c(display_.framebuffer(), display_.width(), display_.height());
+    const int w = display_.width();
+    const int h = display_.height();
+    render::Canvas c(display_.framebuffer(), w, h);
     c.fill(0x00FFFFFFu);
-    c.draw_text(80, 110, "Tome Settings", fonts_, render::FontFamily::Serif,
+    c.draw_text(80, 108, "Tome Settings", fonts_, render::FontFamily::Serif,
                 render::FontStyle::Bold, 54, 0x00141414u);
-    c.draw_hline(80, 140, display_.width() - 160, 0x00333333u, 3);
 
-    const std::vector<std::string> lines = {
-        "Theme: " + std::string(display_.dark_mode() ? "Dark" : "Light"),
-        "Touch Lock: " + std::string(gestures_.touch_locked() ? "ON" : "OFF"),
-        "Frontlight Brightness: " + std::to_string(frontlight_.brightness()) + "%",
-        "Frontlight Warmth: " + std::to_string(frontlight_.warmth()) + "%",
-        "Font: " + std::string(render::FontManager::family_name(layout_cfg_.body_font)) +
-            " " + std::to_string(static_cast<int>(layout_cfg_.font_size_pt)) + "pt",
-        "Wi-Fi: " + std::string(power_wifi_.wifi_state() == hal::WifiState::Off ? "OFF (Power Save)" : "ON"),
-        "Bluetooth: " + std::string(bluetooth_.is_powered() ? "ON" : "OFF"),
-        "Battery: " + std::to_string(power_wifi_.battery_percent()) + "%" +
-            (power_wifi_.is_charging() ? " (Charging)" : ""),
-        "OPDS Catalogs: " + std::to_string(opds_catalogs_.size()),
-        "USB Mode: " + power_wifi_.usb_mode_label(),
-        "Corners: TL=Dark  TR=Lock  BL=Light-  BR=Light+",
-        "Power: Exit to Nickel (0) | Reboot to Nickel (42)",
+    hal::Rect back_btn{w - 260, 48, 180, 74};
+    c.draw_rect(back_btn, 0x00222222u, 2);
+    c.draw_text(static_cast<float>(back_btn.x + 50), static_cast<float>(back_btn.y + 49),
+                "Back", fonts_, render::FontFamily::Sans, render::FontStyle::Regular, 34,
+                0x00141414u);
+    c.draw_hline(80, 145, w - 160, 0x00333333u, 3);
+
+    const std::vector<std::string> rows = {
+        "Open Library (" + std::to_string(books_.size()) + " books)",
+        "OPDS Catalogs (" + std::to_string(opds_catalogs_.size()) + " feeds)",
+        "Theme: " + std::string(display_.dark_mode() ? "Dark" : "Light") + "  [Tap to Toggle]",
+        "Touch Lock: " + std::string(gestures_.touch_locked() ? "ON" : "OFF") + "  [Tap to Toggle]",
+        "Brightness:   [ - ]   " + std::to_string(frontlight_.brightness()) + "%   [ + ]",
+        "Warmth:   [ - ]   " + std::to_string(frontlight_.warmth()) + "%   [ + ]",
+        "Font Size:   [ - ]   " + std::to_string(static_cast<int>(layout_cfg_.font_size_pt)) + "pt   [ + ]",
+        "Font Family: " + std::string(render::FontManager::family_name(layout_cfg_.body_font)) + "  [Tap to Cycle]",
+        "Full E Ink Refresh",
+        "Exit to Nickel",
+        "Reboot to Nickel",
     };
 
-    int y = 230;
-    for (const auto& line : lines) {
-        c.draw_text(80, static_cast<float>(y), line, fonts_, render::FontFamily::Sans,
+    int y = 175;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        hal::Rect box{80, y + 8, w - 160, 92};
+        uint32_t border = (i >= 9) ? 0x00141414u : 0x00AAAAAAu;
+        c.draw_rect(box, border, (i >= 9) ? 3 : 2);
+        c.draw_text(112, static_cast<float>(y + 66), rows[i], fonts_, render::FontFamily::Sans,
                     render::FontStyle::Regular, 34, 0x00141414u);
-        y += 88;
+        y += 110;
     }
+
+    std::string status = "Wi-Fi: " +
+                         std::string(power_wifi_.wifi_state() == hal::WifiState::Off ? "OFF" : "ON") +
+                         "  |  BT: " + std::string(bluetooth_.is_powered() ? "ON" : "OFF") +
+                         "  |  Bat: " + std::to_string(power_wifi_.battery_percent()) + "%" +
+                         (power_wifi_.is_charging() ? "+" : "") +
+                         "  |  Corners: TL=Dark TR=Lock BL=- BR=+";
+    c.draw_text(80, static_cast<float>(h - 62), status, fonts_, render::FontFamily::Sans,
+                render::FontStyle::Regular, 24, 0x00555555u);
 
     draw_toast(c);
     display_.flush_full(hal::RefreshMode::FastMono);
 }
 
 void App::render_opds() {
-    render::Canvas c(display_.framebuffer(), display_.width(), display_.height());
+    const int w = display_.width();
+    render::Canvas c(display_.framebuffer(), w, display_.height());
     c.fill(0x00FFFFFFu);
-    c.draw_text(80, 110, "OPDS Catalogs", fonts_, render::FontFamily::Serif,
+    c.draw_text(80, 108, "OPDS Catalogs", fonts_, render::FontFamily::Serif,
                 render::FontStyle::Bold, 54, 0x00141414u);
+    hal::Rect back_btn{w - 260, 48, 180, 74};
+    c.draw_rect(back_btn, 0x00222222u, 2);
+    c.draw_text(static_cast<float>(back_btn.x + 50), static_cast<float>(back_btn.y + 49),
+                "Back", fonts_, render::FontFamily::Sans, render::FontStyle::Regular, 34,
+                0x00141414u);
+    c.draw_hline(80, 145, w - 160, 0x00333333u, 3);
     int y = 220;
     for (const auto& cat : opds_catalogs_) {
         c.draw_text(80, static_cast<float>(y), cat.name + " — " + cat.url, fonts_,

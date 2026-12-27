@@ -149,6 +149,7 @@ bool KoboPowerWifi::connect(const std::string& ssid, const std::string& psk) {
 
 int KoboPowerWifi::battery_percent() const {
     for (const char* p : {
+             "/sys/class/power_supply/bd71827_bat/capacity",
              "/sys/class/power_supply/mc13892_bat/capacity",
              "/sys/class/power_supply/battery/capacity",
              "/sys/class/power_supply/BAT0/capacity",
@@ -162,6 +163,7 @@ int KoboPowerWifi::battery_percent() const {
 
 bool KoboPowerWifi::is_charging() const {
     for (const char* p : {
+             "/sys/class/power_supply/bd71827_bat/status",
              "/sys/class/power_supply/mc13892_bat/status",
              "/sys/class/power_supply/battery/status",
              "/sys/class/power_supply/BAT0/status",
