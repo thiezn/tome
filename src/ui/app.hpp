@@ -114,6 +114,8 @@ private:
     net::OpdsClient opds_;
 
     AppView view_ = AppView::Library;
+    AppView last_rendered_view_ = AppView::Usbms;  // sentinel so first render forces FullCleanup
+    std::string last_rendered_category_ = "__INIT__";
     std::size_t library_page_ = 0;
     std::string current_category_;  // empty = folder list, "__ALL__" = all books, else folder name
     std::vector<library::CategorySummary> categories_;

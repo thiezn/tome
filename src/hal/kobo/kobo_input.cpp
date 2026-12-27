@@ -89,22 +89,30 @@ void KoboInput::open_device(const std::string& path) {
                      lname.find("bluetooth") != std::string::npos ||
                      lname.find("gamepad") != std::string::npos);
 
+    bool is_non_touch_sensor = (lname.find("accel") != std::string::npos ||
+                                lname.find("gyro") != std::string::npos ||
+                                lname.find("sensor") != std::string::npos);
+
     unsigned long ev_bits[(EV_MAX / (8 * sizeof(unsigned long))) + 1] = {};
     unsigned long abs_bits[(ABS_MAX / (8 * sizeof(unsigned long))) + 1] = {};
     unsigned long key_bits[(KEY_MAX / (8 * sizeof(unsigned long))) + 1] = {};
 
     (void)ioctl(fd, EVIOCGBIT(0, sizeof(ev_bits)), ev_bits);
-    if (test_bit(ev_bits, EV_KEY)) {
+    bool has_ev_key = test_bit(ev_bits, EV_KEY);
+    if (has_ev_key) {
         (void)ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(key_bits)), key_bits);
         dev.uses_btn_touch = test_bit(key_bits, BTN_TOUCH);
     }
-    if (test_bit(ev_bits, EV_ABS) && ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abs_bits)), abs_bits) >= 0) {
-        if (test_bit(abs_bits, ABS_MT_POSITION_X) || test_bit(abs_bits, ABS_X)) {
+    if (!is_non_touch_sensor && test_bit(ev_bits, EV_ABS) &&
+        ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abs_bits)), abs_bits) >= 0) {
+        bool has_mt_x = test_bit(abs_bits, ABS_MT_POSITION_X);
+        bool has_abs_x = test_bit(abs_bits, ABS_X);
+        if (has_mt_x || (has_abs_x && dev.uses_btn_touch)) {
             dev.is_touch = true;
             dev.uses_tracking_id = test_bit(abs_bits, ABS_MT_TRACKING_ID);
             input_absinfo ax{}, ay{};
-            int x_code = test_bit(abs_bits, ABS_MT_POSITION_X) ? ABS_MT_POSITION_X : ABS_X;
-            int y_code = test_bit(abs_bits, ABS_MT_POSITION_Y) ? ABS_MT_POSITION_Y : ABS_Y;
+            int x_code = has_mt_x ? ABS_MT_POSITION_X : ABS_X;
+            int y_code = has_mt_x ? ABS_MT_POSITION_Y : ABS_Y;
             if (ioctl(fd, EVIOCGABS(x_code), &ax) >= 0 && ax.maximum > ax.minimum) {
                 dev.min_x = ax.minimum;
                 dev.max_x = ax.maximum;
@@ -114,6 +122,14 @@ void KoboInput::open_device(const std::string& path) {
                 dev.max_y = ay.maximum;
             }
         }
+    }
+
+    // Skip pure accelerometers / sensors with no touch and no keys.
+    if (is_non_touch_sensor || (!dev.is_touch && !dev.is_bt_hid && !has_ev_key)) {
+        std::fprintf(stderr, "[KoboInput] skipping %s name='%s'\n",
+                     dev.path.c_str(), dev.name.c_str());
+        close(fd);
+        return;
     }
 
     epoll_event ev{};
@@ -147,14 +163,15 @@ void KoboInput::rescan_devices() {
 
 void KoboInput::transform_touch(int raw_x, int raw_y, const InputDevice& dev,
                                 int& out_x, int& out_y) const {
-    // Kobo Libra Colour (KoboMonza): touch_switch_xy = true, touch_mirrored_y = true.
+    // Kobo Libra Colour (Elan Touchscreen raw x=[0..1680], y=[0..1264]):
+    // Portrait orientation mapping verified against live hardware taps in tome.log.
     const int rx_span = std::max(1, dev.max_x - dev.min_x);
     const int ry_span = std::max(1, dev.max_y - dev.min_y);
-    int scaled_x = std::clamp(((raw_x - dev.min_x) * height_) / rx_span, 0, height_ - 1);
-    int scaled_y = std::clamp(((raw_y - dev.min_y) * width_) / ry_span, 0, width_ - 1);
+    int scaled_x = std::clamp(((raw_x - dev.min_x) * (height_ - 1)) / rx_span, 0, height_ - 1);
+    int scaled_y = std::clamp(((raw_y - dev.min_y) * (width_ - 1)) / ry_span, 0, width_ - 1);
 
-    int nx = scaled_y;
-    int ny = (height_ - 1) - scaled_x;
+    int nx = (width_ - 1) - scaled_y;
+    int ny = scaled_x;
 
     switch (rotation_) {
         case 90:

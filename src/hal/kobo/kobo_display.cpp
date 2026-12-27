@@ -43,6 +43,7 @@ static_assert(sizeof(hwtcon_update_data) == 36, "hwtcon_update_data must be 36 b
 static_assert(sizeof(hwtcon_update_marker_data) == 8, "hwtcon_update_marker_data must be 8 bytes");
 
 constexpr unsigned long kHwtconSendUpdate = _IOW('F', 0x2E, struct hwtcon_update_data);
+constexpr unsigned long kHwtconWaitForUpdateSubmission = _IOW('F', 0x37, uint32_t);
 constexpr unsigned long kHwtconWaitForUpdateComplete =
     _IOWR('F', 0x2F, struct hwtcon_update_marker_data);
 
@@ -131,9 +132,9 @@ bool KoboDisplay::init() {
     }
 
     std::fprintf(stderr,
-                 "[KoboDisplay] id='%s' %dx%d bpp=%u line_length=%u smem_len=%zu yoffset=%u hwtcon=%d\n",
+                 "[KoboDisplay] id='%s' %dx%d bpp=%u line_length=%u smem_len=%zu yoffset=%u rotate=%u hwtcon=%d\n",
                  finfo.id, width_, height_, bpp_, line_length_, fb_size_, yoffset_,
-                 is_hwtcon_ ? 1 : 0);
+                 vinfo.rotate, is_hwtcon_ ? 1 : 0);
 
     if (is_hwtcon_) {
         // Ensure MT8113 EPD power rail (fiti) is enabled.
@@ -239,17 +240,24 @@ void KoboDisplay::send_epd_update(const Rect& r, RefreshMode mode) {
         if (ioctl(fd_, kHwtconSendUpdate, &upd) < 0) {
             int first_err = errno;
             upd.waveform_mode = kWaveformAuto;
-            if (ioctl(fd_, kHwtconSendUpdate, &upd) < 0 && !ioctl_error_logged_) {
-                ioctl_error_logged_ = true;
-                std::fprintf(stderr,
-                             "[KoboDisplay] HWTCON_SEND_UPDATE failed (first=%s, auto=%s)\n",
-                             std::strerror(first_err), std::strerror(errno));
+            if (ioctl(fd_, kHwtconSendUpdate, &upd) < 0) {
+                if (!ioctl_error_logged_) {
+                    ioctl_error_logged_ = true;
+                    std::fprintf(stderr,
+                                 "[KoboDisplay] HWTCON_SEND_UPDATE failed (first=%s, auto=%s)\n",
+                                 std::strerror(first_err), std::strerror(errno));
+                }
+            } else {
+                last_submitted_marker_ = upd.update_marker;
             }
-        } else if (mode == RefreshMode::FullCleanup) {
-            hwtcon_update_marker_data mdata{};
-            mdata.update_marker = upd.update_marker;
-            mdata.collision_test = 0;
-            (void)ioctl(fd_, kHwtconWaitForUpdateComplete, &mdata);
+        } else {
+            last_submitted_marker_ = upd.update_marker;
+            if (mode == RefreshMode::FullCleanup) {
+                hwtcon_update_marker_data mdata{};
+                mdata.update_marker = upd.update_marker;
+                mdata.collision_test = 0;
+                (void)ioctl(fd_, kHwtconWaitForUpdateComplete, &mdata);
+            }
         }
         return;
     }
@@ -300,6 +308,12 @@ void KoboDisplay::flush(const Rect& region, RefreshMode mode) {
     if (mode == RefreshMode::StandardText &&
         stats_.turns_since_full + 1 >= static_cast<uint64_t>(full_refresh_interval_)) {
         effective = RefreshMode::FullCleanup;
+    }
+
+    // Wait for HWTCON to finish reading previous framebuffer submission before overwriting.
+    if (is_hwtcon_ && last_submitted_marker_ != 0) {
+        uint32_t marker = last_submitted_marker_;
+        (void)ioctl(fd_, kHwtconWaitForUpdateSubmission, &marker);
     }
 
     blit_region_to_fb(clipped);

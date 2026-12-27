@@ -629,7 +629,11 @@ void App::render_reader() {
 
     render::Canvas c(fb, display_.width(), display_.height());
     draw_toast(c);
-    display_.flush_full(hal::RefreshMode::StandardText);
+    hal::RefreshMode mode = (last_rendered_view_ != AppView::Reader)
+                                ? hal::RefreshMode::FullCleanup
+                                : hal::RefreshMode::StandardText;
+    display_.flush_full(mode);
+    last_rendered_view_ = AppView::Reader;
     prerender_neighbors();
 }
 
@@ -740,7 +744,11 @@ void App::render_library() {
                 0x00555555u);
 
     draw_toast(c);
-    display_.flush_full(hal::RefreshMode::StandardText);
+    bool full = (last_rendered_view_ != AppView::Library ||
+                 last_rendered_category_ != current_category_);
+    display_.flush_full(full ? hal::RefreshMode::FullCleanup : hal::RefreshMode::StandardText);
+    last_rendered_view_ = AppView::Library;
+    last_rendered_category_ = current_category_;
 }
 
 void App::render_settings() {
@@ -792,7 +800,11 @@ void App::render_settings() {
                 render::FontStyle::Regular, 24, 0x00555555u);
 
     draw_toast(c);
-    display_.flush_full(hal::RefreshMode::FastMono);
+    hal::RefreshMode mode = (last_rendered_view_ != AppView::Settings)
+                                ? hal::RefreshMode::FullCleanup
+                                : hal::RefreshMode::StandardText;
+    display_.flush_full(mode);
+    last_rendered_view_ = AppView::Settings;
 }
 
 void App::render_opds() {
@@ -813,7 +825,11 @@ void App::render_opds() {
                     render::FontFamily::Sans, render::FontStyle::Regular, 28, 0x00222222u);
         y += 80;
     }
-    display_.flush_full(hal::RefreshMode::StandardText);
+    hal::RefreshMode mode = (last_rendered_view_ != AppView::Opds)
+                                ? hal::RefreshMode::FullCleanup
+                                : hal::RefreshMode::StandardText;
+    display_.flush_full(mode);
+    last_rendered_view_ = AppView::Opds;
 }
 
 void App::render_usbms() {

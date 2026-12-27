@@ -60,6 +60,7 @@ private:
     bool dark_mode_ = false;
     int full_refresh_interval_ = 8;
     uint32_t update_marker_ = 1;
+    uint32_t last_submitted_marker_ = 0;
     std::vector<uint32_t> canvas_;
     RefreshStats stats_{};
 };
