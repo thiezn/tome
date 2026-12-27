@@ -432,9 +432,11 @@ void test_hotspots_touch_lock_display_and_frontlight() {
 void test_sqlite_wifi_usbms_bluetooth() {
     fs::path dir = make_temp_dir("sys");
     fs::create_directories(dir / ".adds" / "koreader");
+    fs::create_directories(dir / ".books");
     fs::create_directories(dir / "Books");
     {
         std::ofstream(dir / ".adds" / "koreader" / "hidden.epub") << "skip";
+        std::ofstream(dir / ".books" / "kobo_book.epub") << "kobo";
         std::ofstream(dir / "Books" / "visible.epub") << "book";
     }
 
@@ -443,10 +445,10 @@ void test_sqlite_wifi_usbms_bluetooth() {
         tome::library::Database db;
         CHECK(db.open(db_path));
         int found = db.scan_library_dir(dir.string());
-        CHECK(found == 1);  // Skipped .adds/koreader!
+        CHECK(found == 2);  // Found Books/visible.epub + .books/kobo_book.epub; skipped .adds/koreader!
 
         auto books = db.list_books();
-        CHECK(books.size() == 1);
+        CHECK(books.size() == 2);
         tome::library::ReadingState st;
         st.book_id = books[0].id;
         st.chapter_idx = 2;
@@ -463,7 +465,7 @@ void test_sqlite_wifi_usbms_bluetooth() {
         tome::library::Database db;
         CHECK(db.open(db_path));
         auto books = db.list_books();
-        CHECK(books.size() == 1);
+        CHECK(books.size() == 2);
         tome::library::ReadingState loaded;
         CHECK(db.load_reading_state(books[0].id, loaded));
         CHECK(loaded.chapter_idx == 2);

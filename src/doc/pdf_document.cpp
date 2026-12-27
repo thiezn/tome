@@ -77,9 +77,9 @@ bool PdfDocument::render_fixed_page(std::size_t page_idx, int w, int h, bool dar
     auto* ctx = static_cast<fz_context*>(ctx_);
     auto* fdoc = static_cast<fz_document*>(doc_);
 
-    fz_page* page = nullptr;
-    fz_pixmap* pix = nullptr;
-    bool ok = false;
+    fz_page* volatile page = nullptr;
+    fz_pixmap* volatile pix = nullptr;
+    volatile bool ok = false;
     fz_try(ctx) {
         page = fz_load_page(ctx, fdoc, static_cast<int>(page_idx));
         fz_rect bounds = fz_bound_page(ctx, page);

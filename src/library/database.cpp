@@ -242,8 +242,9 @@ int Database::scan_library_dir(const std::string& root_dir) {
         const auto& entry = *it;
         std::string name = entry.path().filename().string();
         if (entry.is_directory(ec)) {
-            // Never scan hidden Kobo/KOReader system directories (.kobo, .adds, .git, etc.).
-            if (!name.empty() && name[0] == '.') {
+            // Never scan hidden Kobo/KOReader system directories (.kobo, .adds, .git, etc.),
+            // while allowing Kobo's user books directory (.books).
+            if (!name.empty() && name[0] == '.' && name != ".books") {
                 it.disable_recursion_pending();
             }
             continue;

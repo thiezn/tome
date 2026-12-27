@@ -262,10 +262,16 @@ std::vector<RenderedLine> Paginator::layout_paragraph_knuth_plass(const doc::Blo
             if (slack < 0.0f) {
                 badness = 10000.0 + (-slack) * 500.0;
             } else if (!is_last) {
-                if (justify && spaces > 0) {
-                    double stretch_ratio = slack / (static_cast<double>(spaces) * space_w * 0.8);
-                    badness = 100.0 * std::pow(stretch_ratio, 3.0);
-                    if (badness > 10000.0) badness = 10000.0;
+                if (justify) {
+                    if (spaces == 0) {
+                        // Strongly penalize single-word lines in justified text.
+                        badness = 10000.0;
+                    } else {
+                        double max_stretch = static_cast<double>(spaces) * space_w * 1.5;
+                        double stretch_ratio = slack / std::max(1.0, max_stretch);
+                        badness = 100.0 * std::pow(stretch_ratio, 3.0);
+                        if (badness > 10000.0) badness = 10000.0;
+                    }
                 } else {
                     double frac = slack / std::max(1.0f, max_width);
                     badness = 100.0 * std::pow(frac * 2.5, 3.0);

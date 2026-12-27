@@ -51,8 +51,9 @@ public:
     void tick(uint64_t now_ms);
     int run();
 
-    // Inspection helpers for offline tests
+    // Inspection helpers for offline tests and screenshot generation
     AppView current_view() const { return view_; }
+    void set_view(AppView v) { view_ = v; }
     std::size_t current_chapter() const { return chapter_idx_; }
     std::size_t current_page() const { return page_idx_; }
     std::size_t chapter_page_count() const;

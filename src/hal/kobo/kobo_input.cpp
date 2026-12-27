@@ -158,15 +158,13 @@ void KoboInput::transform_touch(int raw_x, int raw_y, const InputDevice& dev,
 
 KeyCode KoboInput::map_physical_key(uint16_t code) const {
     switch (code) {
-        case 193: /* Kobo Libra page-turn button (forward/bottom) */
+        case KEY_F23: /* 193: Kobo Libra page-turn button (forward/bottom) */
         case KEY_PAGEDOWN:
         case KEY_RIGHT:
-        case KEY_F23:
             return KeyCode::PageNext;
-        case 194: /* Kobo Libra page-turn button (back/top) */
+        case KEY_F24: /* 194: Kobo Libra page-turn button (back/top) */
         case KEY_PAGEUP:
         case KEY_LEFT:
-        case KEY_F24:
             return KeyCode::PagePrev;
         case KEY_POWER:
             return KeyCode::Power;
