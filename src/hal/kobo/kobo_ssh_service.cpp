@@ -2,10 +2,15 @@
 
 #include "hal/kobo/kobo_hal.hpp"
 
+#include <arpa/inet.h>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <ifaddrs.h>
+#include <netinet/in.h>
 #include <sstream>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -42,43 +47,11 @@ int run_ssh_cmd(const std::vector<std::string>& args) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
-std::string run_ssh_capture(const std::vector<std::string>& args) {
-    int pipefd[2];
-    if (pipe(pipefd) != 0) return {};
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pipefd[0]);
-        close(pipefd[1]);
-        return {};
-    }
-    if (pid == 0) {
-        dup2(pipefd[1], STDOUT_FILENO);
-        close(pipefd[0]);
-        close(pipefd[1]);
-        std::vector<char*> argv;
-        argv.reserve(args.size() + 1);
-        for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
-        argv.push_back(nullptr);
-        execvp(argv[0], argv.data());
-        _exit(127);
-    }
-    close(pipefd[1]);
-    std::string out;
-    char buf[512];
-    ssize_t n = 0;
-    while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
-        out.append(buf, static_cast<std::size_t>(n));
-    }
-    close(pipefd[0]);
-    int status = 0;
-    waitpid(pid, &status, 0);
-    return out;
-}
-
 }  // namespace
 
 std::string KoboSshService::find_dropbear_binary() const {
     const char* candidates[] = {
+        "/tmp/tome_runtime/bin/dropbear",
         "/bin/dropbear",
         "/mnt/onboard/.adds/tome/bin/dropbear",
         "/usr/sbin/dropbear",
@@ -98,6 +71,7 @@ bool KoboSshService::ensure_host_key() const {
     if (stat(kHostKeyPath, &st) == 0) return true;
 
     const char* keygen_candidates[] = {
+        "/tmp/tome_runtime/bin/dropbearkey",
         "/bin/dropbearkey",
         "/mnt/onboard/.adds/tome/bin/dropbearkey",
         "/usr/bin/dropbearkey",
@@ -162,16 +136,32 @@ bool KoboSshService::stop() {
 }
 
 std::string KoboSshService::local_ip() const {
-    std::string out = run_ssh_capture({"ip", "-4", "addr", "show", "wlan0"});
-    std::istringstream iss(out);
-    std::string tok;
-    while (iss >> tok) {
-        if (tok == "inet" && (iss >> tok)) {
-            auto slash = tok.find('/');
-            return (slash != std::string::npos) ? tok.substr(0, slash) : tok;
+    const char* env_iface = std::getenv("INTERFACE");
+    std::string preferred = (env_iface && *env_iface != '\0') ? env_iface : "wlan0";
+
+    struct ifaddrs* ifaddr = nullptr;
+    if (getifaddrs(&ifaddr) != 0 || !ifaddr) return "";
+
+    std::string exact;
+    std::string fallback;
+    for (struct ifaddrs* ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+        if (!ifa->ifa_name || std::strcmp(ifa->ifa_name, "lo") == 0) continue;
+
+        char buf[INET_ADDRSTRLEN] = {};
+        auto* sa = reinterpret_cast<struct sockaddr_in*>(ifa->ifa_addr);
+        if (!inet_ntop(AF_INET, &sa->sin_addr, buf, sizeof(buf))) continue;
+
+        if (preferred == ifa->ifa_name) {
+            exact = buf;
+            break;
+        }
+        if (fallback.empty()) {
+            fallback = buf;
         }
     }
-    return "";
+    freeifaddrs(ifaddr);
+    return !exact.empty() ? exact : fallback;
 }
 
 int KoboSshService::authorized_keys_count() const {

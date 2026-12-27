@@ -33,6 +33,7 @@ enum class InputEventType {
     KeyPress,
     KeyRelease,
     BluetoothHidKey,
+    OrientationChanged,
     Quit
 };
 
@@ -46,6 +47,7 @@ struct InputEvent {
     uint64_t timestamp_ms = 0;
     int pressure = 0;
     bool is_eraser = false;
+    int orientation_deg = 0;
 };
 
 // Pure palm-rejection state machine for Kobo Stylus 2 + capacitive touchscreen.
@@ -123,8 +125,31 @@ inline void map_logical_to_physical_coords(int lx, int ly,
     }
 }
 
+// Shared accelerometer EV_MSC:MSC_RAW orientation mapping for Kobo (kx122 / mma8x5x).
+// Values match Linux drivers/input/touchscreen/kx122.c and drivers/hwmon/mma8x5x.c.
+inline bool map_kobo_accel_msc_raw(int value, int& out_deg) {
+    switch (value) {
+        case 0x18:  // MSC_RAW_GSENSOR_PORTRAIT_UP
+            out_deg = 0;
+            return true;
+        case 0x19:  // MSC_RAW_GSENSOR_LANDSCAPE_RIGHT
+            out_deg = 90;
+            return true;
+        case 0x17:  // MSC_RAW_GSENSOR_PORTRAIT_DOWN
+            out_deg = 180;
+            return true;
+        case 0x1a:  // MSC_RAW_GSENSOR_LANDSCAPE_LEFT
+            out_deg = 270;
+            return true;
+        default:
+            return false;
+    }
+}
+
 // Shared touch coordinate transform for Kobo Libra Colour (Elan Touchscreen, raw x=[0..1680], y=[0..1264]).
-// Verified against real tome.log taps for both fb_rotate=1 (17:38:15) and fb_rotate=3 (21:04:57).
+// KoboMonza has touch_switch_xy=true, touch_mirrored_x=false, touch_mirrored_y=true (det=+1).
+// Verified against KOReader device.lua (adjustABS_SwitchAxesAndMirrorY) and real tome.log taps for
+// both fb_rotate=1 (21:21:56) and fb_rotate=3 (22:12:48).
 // First maps raw sensor coordinates -> physical framebuffer coordinates (phys_w x phys_h) using kernel
 // vinfo.rotate (fb_rotate: 0,1,2,3), then applies Tome's software app_rotation as the exact inverse of
 // map_logical_to_physical_coords().
@@ -150,7 +175,7 @@ inline void transform_kobo_monza_touch(int raw_x, int raw_y,
             // Landscape 0° (phys_w=1680, phys_h=1264)
             int sx = clamp_i(((raw_x - min_x) * (phys_w - 1)) / rx_span, 0, phys_w - 1);
             int sy = clamp_i(((raw_y - min_y) * (phys_h - 1)) / ry_span, 0, phys_h - 1);
-            nx = sx;
+            nx = (phys_w - 1) - sx;
             ny = (phys_h - 1) - sy;
             break;
         }
@@ -158,24 +183,24 @@ inline void transform_kobo_monza_touch(int raw_x, int raw_y,
             // Landscape 180° (phys_w=1680, phys_h=1264)
             int sx = clamp_i(((raw_x - min_x) * (phys_w - 1)) / rx_span, 0, phys_w - 1);
             int sy = clamp_i(((raw_y - min_y) * (phys_h - 1)) / ry_span, 0, phys_h - 1);
-            nx = (phys_w - 1) - sx;
+            nx = sx;
             ny = sy;
             break;
         }
         case 3: {
-            // Portrait CCW (180° opposite of fb_rotate=1, verified against 21:04:57 tome.log)
+            // Portrait CCW (180° opposite of fb_rotate=1, verified against 22:12:48 tome.log)
             int sx = clamp_i(((raw_x - min_x) * (phys_h - 1)) / rx_span, 0, phys_h - 1);
             int sy = clamp_i(((raw_y - min_y) * (phys_w - 1)) / ry_span, 0, phys_w - 1);
-            nx = sy;
+            nx = (phys_w - 1) - sy;
             ny = sx;
             break;
         }
         case 1:
         default: {
-            // Portrait CW (verified against 17:38:15 tome.log)
+            // Portrait CW (verified against 21:21:56 tome.log & KOReader KoboMonza)
             int sx = clamp_i(((raw_x - min_x) * (phys_h - 1)) / rx_span, 0, phys_h - 1);
             int sy = clamp_i(((raw_y - min_y) * (phys_w - 1)) / ry_span, 0, phys_w - 1);
-            nx = (phys_w - 1) - sy;
+            nx = sy;
             ny = (phys_h - 1) - sx;
             break;
         }
@@ -207,8 +232,9 @@ inline void transform_kobo_monza_touch(int raw_x, int raw_y,
 // KEY_PAGEUP=104, KEY_PAGEDOWN=109, KEY_LEFT=105, KEY_RIGHT=106,
 // KEY_HOME=102, KEY_POWER=116, KEY_MENU=139, KEY_BACK=158,
 // KEY_VOLUMEUP=115, KEY_VOLUMEDOWN=114.
-inline KeyCode map_kobo_physical_key(uint16_t code, int rotation) {
-    int r = ((rotation % 360) + 360) % 360;
+inline KeyCode map_kobo_physical_key(uint16_t code, int rotation, int fb_rotate = 1) {
+    int fb_deg = (((fb_rotate & 3) - 1 + 4) % 4) * 90;
+    int r = (fb_deg + ((rotation % 360) + 360) % 360) % 360;
     bool swap_page_buttons = (r == 90 || r == 180);
     switch (code) {
         case 194:  // KEY_F24: Kobo Libra Colour bottom button (RPgFwd / Next at 0/270)

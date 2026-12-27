@@ -845,13 +845,20 @@ void SettingsView::render_bluetooth_submenu(render::Canvas& c, const hal::Rect& 
     }
 
     // Paginated device list
-    if (bt_devices_.empty()) refresh_bt_list();
     int card_h = scaled_px(scale, 108);
     int avail_h = (body.y + body.h - pag_h - scaled_px(scale, 14)) - y;
     int per_page = std::max(1, avail_h / (card_h + gap));
     int total_pages = std::max(1, (static_cast<int>(bt_devices_.size()) + per_page - 1) / per_page);
     int page = std::clamp(current_page(), 0, total_pages - 1);
     set_current_page(page);
+
+    if (bt_devices_.empty()) {
+        c.draw_text(static_cast<float>(body.x + pad_x), static_cast<float>(y + 44),
+                    bt_on ? "No devices found. Tap Scan Devices."
+                          : "Turn on Bluetooth and tap Scan Devices.",
+                    fonts_, render::FontFamily::Sans, render::FontStyle::Regular,
+                    scaled_px(scale, 26), pal_.muted);
+    }
 
     int start = page * per_page;
     int end = std::min(static_cast<int>(bt_devices_.size()), start + per_page);

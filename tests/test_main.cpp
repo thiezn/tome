@@ -611,21 +611,22 @@ void test_opds_client_offline() {
 }
 
 void test_kobo_monza_touch_replay() {
-    // Exact raw Elan Touchscreen coordinates captured from real Kobo Libra Colour tome.log.
+    // Exact raw Elan Touchscreen coordinates captured from real Kobo Libra Colour tome.log
+    // (non-mirrored X, matching KOReader KoboMonza adjustABS_SwitchAxesAndMirrorY).
     int x = 0, y = 0;
 
-    // Top-right [Settings] button tap
-    tome::hal::transform_kobo_monza_touch(1618, 162, 0, 1680, 0, 1264, 1264, 1680, 0, x, y);
+    // Top-right [Settings] button tap (real 21:21:56 fb_rotate=1 tome.log)
+    tome::hal::transform_kobo_monza_touch(1570, 1083, 0, 1680, 0, 1264, 1264, 1680, 0, x, y);
     CHECK(x >= 994 && x <= 1184);
     CHECK(y >= 48 && y <= 122);
 
     // Bottom-left [Prev] button tap
-    tome::hal::transform_kobo_monza_touch(91, 1104, 0, 1680, 0, 1264, 1264, 1680, 0, x, y);
+    tome::hal::transform_kobo_monza_touch(91, 160, 0, 1680, 0, 1264, 1264, 1680, 0, x, y);
     CHECK(x >= 80 && x <= 280);
     CHECK(y >= 1570 && y <= 1644);
 
     // Bottom-right [Next] button tap
-    tome::hal::transform_kobo_monza_touch(75, 166, 0, 1680, 0, 1264, 1264, 1680, 0, x, y);
+    tome::hal::transform_kobo_monza_touch(75, 1098, 0, 1680, 0, 1264, 1264, 1680, 0, x, y);
     CHECK(x >= 984 && x <= 1184);
     CHECK(y >= 1570 && y <= 1644);
 
@@ -652,7 +653,7 @@ void test_kobo_monza_touch_replay() {
     CHECK(app.init());
 
     // Tap [Settings] via real raw coordinates
-    tome::hal::transform_kobo_monza_touch(1618, 162, 0, 1680, 0, 1264, 1264, 1680, 0, x, y);
+    tome::hal::transform_kobo_monza_touch(1570, 1083, 0, 1680, 0, 1264, 1264, 1680, 0, x, y);
     input.push_tap(x, y, 100);
     tome::hal::InputEvent ev;
     while (input.poll_event(ev, 0)) app.handle_event(ev);
@@ -1074,17 +1075,22 @@ void test_rotation_and_touch_bijection() {
     // 1. Replay real tome.log Elan Touchscreen coordinates for BOTH fb_rotate=1 and fb_rotate=3.
     int x = 0, y = 0;
 
-    // fb_rotate=1 (17:38:15 run): top-right Settings tap raw=(1618, 162) -> (~1101, ~61)
-    tome::hal::transform_kobo_monza_touch(1618, 162, 0, 1680, 0, 1264, 1264, 1680, 0, x, y, 1);
+    // fb_rotate=1 (21:21:56 run): top-right Settings tap raw=(1570, 1083) -> (1082, 110)
+    tome::hal::transform_kobo_monza_touch(1570, 1083, 0, 1680, 0, 1264, 1264, 1680, 0, x, y, 1);
     CHECK(x >= 994 && x <= 1184);
     CHECK(y >= 48 && y <= 122);
 
-    // fb_rotate=1: folder row tap raw=(1189, 400) -> (~863, ~490)
-    tome::hal::transform_kobo_monza_touch(1189, 400, 0, 1680, 0, 1264, 1264, 1680, 0, x, y, 1);
-    CHECK(x >= 800 && x <= 920);
-    CHECK(y >= 450 && y <= 530);
+    // fb_rotate=3 (22:12:48 run): right-side '+' tap raw=(437, 91) -> (1173, 436)
+    tome::hal::transform_kobo_monza_touch(437, 91, 0, 1680, 0, 1264, 1264, 1680, 0, x, y, 3);
+    CHECK(x >= 1150 && x <= 1200);
+    CHECK(y >= 420 && y <= 460);
 
-    // fb_rotate=3 (21:04:57 run): 180° opposite of fb_rotate=1 for the exact same raw tap!
+    // fb_rotate=3 (22:12:48 run): left-side '-' tap raw=(449, 1174) -> (90, 448)
+    tome::hal::transform_kobo_monza_touch(449, 1174, 0, 1680, 0, 1264, 1264, 1680, 0, x, y, 3);
+    CHECK(x >= 70 && x <= 120);
+    CHECK(y >= 430 && y <= 470);
+
+    // fb_rotate=3 is the exact 180° opposite of fb_rotate=1 for the same raw tap.
     int x1 = 0, y1 = 0, x3 = 0, y3 = 0;
     tome::hal::transform_kobo_monza_touch(1601, 180, 0, 1680, 0, 1264, 1264, 1680, 0, x1, y1, 1);
     tome::hal::transform_kobo_monza_touch(1601, 180, 0, 1680, 0, 1264, 1264, 1680, 0, x3, y3, 3);
@@ -1115,21 +1121,21 @@ void test_rotation_and_touch_bijection() {
                 int raw_x = 0, raw_y = 0;
                 switch (fb_rot) {
                     case 0:
-                        raw_x = px;
+                        raw_x = (phys_w - 1) - px;
                         raw_y = (phys_h - 1) - py;
                         break;
                     case 2:
-                        raw_x = (phys_w - 1) - px;
+                        raw_x = px;
                         raw_y = py;
                         break;
                     case 3:
                         raw_x = py;
-                        raw_y = px;
+                        raw_y = (phys_w - 1) - px;
                         break;
                     case 1:
                     default:
                         raw_x = (phys_h - 1) - py;
-                        raw_y = (phys_w - 1) - px;
+                        raw_y = px;
                         break;
                 }
 
@@ -1785,6 +1791,104 @@ void test_zero_polling_timeout_and_pdf_prerender() {
     fs::remove_all(dir);
 }
 
+void test_buttons_accel_autorotate_and_bt_feedback() {
+    // 1. Physical button mapping accounts for both app_rotation and kernel fb_rotate.
+    // fb_rotate=1 (default): KEY_F24 (194) is bottom -> PageNext, KEY_F23 (193) is top -> PagePrev.
+    CHECK(tome::hal::map_kobo_physical_key(194, 0, 1) == tome::hal::KeyCode::PageNext);
+    CHECK(tome::hal::map_kobo_physical_key(193, 0, 1) == tome::hal::KeyCode::PagePrev);
+    CHECK(tome::hal::map_kobo_physical_key(194, 180, 1) == tome::hal::KeyCode::PagePrev);
+    CHECK(tome::hal::map_kobo_physical_key(193, 180, 1) == tome::hal::KeyCode::PageNext);
+
+    // fb_rotate=3 (180° opposite of fb_rotate=1): buttons are inverted at app_rot=0, flipped back at app_rot=180.
+    CHECK(tome::hal::map_kobo_physical_key(194, 0, 3) == tome::hal::KeyCode::PagePrev);
+    CHECK(tome::hal::map_kobo_physical_key(193, 0, 3) == tome::hal::KeyCode::PageNext);
+    CHECK(tome::hal::map_kobo_physical_key(194, 180, 3) == tome::hal::KeyCode::PageNext);
+    CHECK(tome::hal::map_kobo_physical_key(193, 180, 3) == tome::hal::KeyCode::PagePrev);
+
+    // 2. Accelerometer EV_MSC:MSC_RAW orientation helper.
+    int deg = -1;
+    CHECK(tome::hal::map_kobo_accel_msc_raw(0x18, deg) && deg == 0);
+    CHECK(tome::hal::map_kobo_accel_msc_raw(0x19, deg) && deg == 90);
+    CHECK(tome::hal::map_kobo_accel_msc_raw(0x17, deg) && deg == 180);
+    CHECK(tome::hal::map_kobo_accel_msc_raw(0x1a, deg) && deg == 270);
+    CHECK(!tome::hal::map_kobo_accel_msc_raw(0x1b, deg));
+    CHECK(!tome::hal::map_kobo_accel_msc_raw(0x1c, deg));
+
+    // 3. App auto-rotation responds to OrientationChanged and respects OrientationLock & auto_rotation flag.
+    struct FailingBt : tome::hal::mock::MockBluetooth {
+        bool fail_enable = false;
+        bool set_powered(bool on) override {
+            if (on && fail_enable) return false;
+            return tome::hal::mock::MockBluetooth::set_powered(on);
+        }
+    };
+
+    fs::path dir = make_temp_dir("autorot_bt");
+    tome::hal::mock::MockDisplay disp(1264, 1680, 300);
+    tome::hal::mock::MockInput input;
+    tome::hal::mock::MockFrontlight light;
+    tome::hal::mock::MockPowerWifi wifi;
+    FailingBt bt;
+    tome::ui::AppConfig cfg;
+    cfg.library_dir = dir.string();
+    cfg.data_dir = (dir / "data").string();
+    tome::ui::App app(disp, input, light, wifi, bt, cfg);
+    CHECK(app.init());
+
+    // Default auto_rotation should be enabled on fresh install.
+    CHECK(app.auto_rotation() == true);
+
+    auto send_orient = [&](int target_deg, uint64_t ts) {
+        tome::hal::InputEvent ev{};
+        ev.type = tome::hal::InputEventType::OrientationChanged;
+        ev.orientation_deg = target_deg;
+        ev.timestamp_ms = ts;
+        app.handle_event(ev);
+    };
+
+    // MockDisplay has fb_rotate() == 1 (fb_deg == 0).
+    send_orient(180, 1000);
+    CHECK(app.screen_rotation() == 180);
+    CHECK(disp.rotation() == 180);
+
+    // Portrait lock allows 0/180, ignores 90/270.
+    app.set_orientation_lock(tome::hal::OrientationLock::Portrait);
+    send_orient(90, 1100);
+    CHECK(app.screen_rotation() == 180);
+    send_orient(0, 1200);
+    CHECK(app.screen_rotation() == 0);
+
+    // Landscape lock allows 90/270, ignores 0/180.
+    app.set_orientation_lock(tome::hal::OrientationLock::Landscape);
+    send_orient(180, 1300);
+    CHECK(app.screen_rotation() == 0);
+    send_orient(270, 1400);
+    CHECK(app.screen_rotation() == 270);
+
+    // Manual fixed rotation disables auto-rotation.
+    app.set_orientation_lock(tome::hal::OrientationLock::Unlocked);
+    app.set_screen_rotation(90, false);
+    send_orient(0, 1500);
+    CHECK(app.screen_rotation() == 90);
+
+    // 4. Bluetooth toggle reports honest toast on failure vs success.
+    bt.fail_enable = true;
+    app.toggle_bluetooth();
+    CHECK(app.last_toast() == "Bluetooth failed");
+    CHECK(!bt.is_powered());
+
+    bt.fail_enable = false;
+    app.toggle_bluetooth();
+    CHECK(app.last_toast() == "Bluetooth ON");
+    CHECK(bt.is_powered());
+
+    app.toggle_bluetooth();
+    CHECK(app.last_toast() == "Bluetooth OFF");
+    CHECK(!bt.is_powered());
+
+    fs::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -1810,6 +1914,8 @@ int main() {
     run_test("slate_dirty_region_diffing", test_slate_dirty_region_diffing);
     run_test("palm_rejection_and_stylus_fast_path", test_palm_rejection_and_stylus_fast_path);
     run_test("zero_polling_timeout_and_pdf_prerender", test_zero_polling_timeout_and_pdf_prerender);
+    run_test("buttons_accel_autorotate_and_bt_feedback",
+             test_buttons_accel_autorotate_and_bt_feedback);
 
     std::cout << "\nSummary: " << g_passed << " test groups passed, " << g_failed << " assertions failed.\n";
     return g_failed == 0 ? 0 : 1;

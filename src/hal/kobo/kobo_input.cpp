@@ -131,9 +131,11 @@ void KoboInput::open_device(const std::string& path) {
                      lname.find("bluetooth") != std::string::npos ||
                      lname.find("gamepad") != std::string::npos);
 
-    bool is_non_touch_sensor = (lname.find("accel") != std::string::npos ||
-                                lname.find("gyro") != std::string::npos ||
-                                lname.find("sensor") != std::string::npos);
+    bool is_accel = (lname.find("kx122") != std::string::npos ||
+                     lname.find("accel") != std::string::npos ||
+                     lname.find("gyro") != std::string::npos ||
+                     lname.find("mma8") != std::string::npos);
+    dev.is_accel = is_accel;
 
     unsigned long ev_bits[(EV_MAX / (8 * sizeof(unsigned long))) + 1] = {};
     unsigned long abs_bits[(ABS_MAX / (8 * sizeof(unsigned long))) + 1] = {};
@@ -141,14 +143,14 @@ void KoboInput::open_device(const std::string& path) {
 
     (void)ioctl(fd, EVIOCGBIT(0, sizeof(ev_bits)), ev_bits);
     bool has_ev_key = test_bit(ev_bits, EV_KEY);
-    if (has_ev_key) {
+    if (!is_accel && has_ev_key) {
         (void)ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(key_bits)), key_bits);
         dev.uses_btn_touch = test_bit(key_bits, BTN_TOUCH);
         dev.is_stylus = test_bit(key_bits, BTN_TOOL_PEN) ||
                         test_bit(key_bits, BTN_TOOL_RUBBER) ||
                         test_bit(key_bits, BTN_STYLUS);
     }
-    if (!is_non_touch_sensor && test_bit(ev_bits, EV_ABS) &&
+    if (!is_accel && test_bit(ev_bits, EV_ABS) &&
         ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abs_bits)), abs_bits) >= 0) {
         bool has_mt_x = test_bit(abs_bits, ABS_MT_POSITION_X);
         bool has_abs_x = test_bit(abs_bits, ABS_X);
@@ -175,8 +177,8 @@ void KoboInput::open_device(const std::string& path) {
         }
     }
 
-    // Skip pure accelerometers / sensors with no touch, stylus, and no keys.
-    if (is_non_touch_sensor || (!dev.is_touch && !dev.is_stylus && !dev.is_bt_hid && !has_ev_key)) {
+    // Skip pure non-accel sensors with no touch, stylus, and no keys.
+    if (!dev.is_accel && !dev.is_touch && !dev.is_stylus && !dev.is_bt_hid && !has_ev_key) {
         std::fprintf(stderr, "[KoboInput] skipping %s name='%s'\n",
                      dev.path.c_str(), dev.name.c_str());
         close(fd);
@@ -201,9 +203,10 @@ void KoboInput::open_device(const std::string& path) {
     }
 
     std::fprintf(stderr,
-                 "[KoboInput] opened %s name='%s' grab=%d touch=%d stylus=%d bt=%d x=[%d..%d] y=[%d..%d] tid=%d btn_touch=%d fb_rotate=%d\n",
+                 "[KoboInput] opened %s name='%s' grab=%d touch=%d stylus=%d bt=%d accel=%d x=[%d..%d] y=[%d..%d] tid=%d btn_touch=%d fb_rotate=%d\n",
                  dev.path.c_str(), dev.name.c_str(), dev.grabbed ? 1 : 0,
                  dev.is_touch ? 1 : 0, dev.is_stylus ? 1 : 0, dev.is_bt_hid ? 1 : 0,
+                 dev.is_accel ? 1 : 0,
                  dev.min_x, dev.max_x, dev.min_y, dev.max_y,
                  dev.uses_tracking_id ? 1 : 0, dev.uses_btn_touch ? 1 : 0, fb_rotate_);
 
@@ -229,7 +232,7 @@ void KoboInput::transform_touch(int raw_x, int raw_y, const InputDevice& dev,
 }
 
 KeyCode KoboInput::map_physical_key(uint16_t code) const {
-    return map_kobo_physical_key(code, rotation_);
+    return map_kobo_physical_key(code, rotation_, fb_rotate_);
 }
 
 void KoboInput::drain_events() {
@@ -417,6 +420,18 @@ bool KoboInput::poll_event(InputEvent& out, int timeout_ms) {
                             pending_events_.push_back(kev);
                         }
                     }
+                }
+            } else if (it->is_accel && ie.type == EV_MSC && ie.code == MSC_RAW) {
+                int target_deg = 0;
+                if (map_kobo_accel_msc_raw(ie.value, target_deg)) {
+                    std::fprintf(stderr,
+                                 "[KoboInput] accel MSC_RAW=0x%x -> orientation=%d\n",
+                                 static_cast<unsigned int>(ie.value), target_deg);
+                    InputEvent oev{};
+                    oev.type = InputEventType::OrientationChanged;
+                    oev.timestamp_ms = ts_ms;
+                    oev.orientation_deg = target_deg;
+                    pending_events_.push_back(oev);
                 }
             } else if (ie.type == EV_SYN && ie.code == SYN_MT_REPORT && it->is_touch) {
                 it->saw_mt_sync = true;

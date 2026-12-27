@@ -2,6 +2,9 @@
 
 #include "hal/kobo/kobo_hal.hpp"
 
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -9,6 +12,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <vector>
@@ -76,6 +81,53 @@ bool path_exists(const std::string& p) {
     return stat(p.c_str(), &st) == 0;
 }
 
+std::string find_wpa_supplicant_conf() {
+    for (const char* p : {
+             "/mnt/onboard/.kobo/wpa_supplicant.conf",
+             "/etc/wpa_supplicant/wpa_supplicant.conf",
+         }) {
+        if (path_exists(p)) return p;
+    }
+    return "/etc/wpa_supplicant/wpa_supplicant.conf";
+}
+
+void obtain_dhcp_ip(const std::string& iface) {
+    if (path_exists("/sbin/dhcpcd")) {
+        int rc = run_cmd({"/sbin/dhcpcd", "-d", "-t", "15", "-w", iface});
+        std::fprintf(stderr, "[KoboWifi] dhcpcd(%s) rc=%d\n", iface.c_str(), rc);
+    } else {
+        int rc = run_cmd({"udhcpc", "-S", "-i", iface, "-s", "/etc/udhcpc.d/default.script",
+                          "-b", "-q"});
+        std::fprintf(stderr, "[KoboWifi] udhcpc(%s) rc=%d\n", iface.c_str(), rc);
+    }
+}
+
+std::string get_ipv4_via_ifaddrs(const std::string& preferred_iface) {
+    struct ifaddrs* ifaddr = nullptr;
+    if (getifaddrs(&ifaddr) != 0 || !ifaddr) return "";
+
+    std::string fallback;
+    std::string exact;
+    for (struct ifaddrs* ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+        if (!ifa->ifa_name || std::strcmp(ifa->ifa_name, "lo") == 0) continue;
+
+        char buf[INET_ADDRSTRLEN] = {};
+        auto* sa = reinterpret_cast<struct sockaddr_in*>(ifa->ifa_addr);
+        if (!inet_ntop(AF_INET, &sa->sin_addr, buf, sizeof(buf))) continue;
+
+        if (!preferred_iface.empty() && preferred_iface == ifa->ifa_name) {
+            exact = buf;
+            break;
+        }
+        if (fallback.empty()) {
+            fallback = buf;
+        }
+    }
+    freeifaddrs(ifaddr);
+    return !exact.empty() ? exact : fallback;
+}
+
 }  // namespace
 
 KoboPowerWifi::KoboPowerWifi(int idle_timeout_sec)
@@ -84,6 +136,9 @@ KoboPowerWifi::KoboPowerWifi(int idle_timeout_sec)
 }
 
 std::string KoboPowerWifi::detect_wifi_iface() const {
+    if (const char* env_iface = std::getenv("INTERFACE")) {
+        if (*env_iface != '\0') return env_iface;
+    }
     for (const char* iface : {"wlan0", "eth0"}) {
         if (path_exists(std::string("/sys/class/net/") + iface)) {
             return iface;
@@ -94,23 +149,74 @@ std::string KoboPowerWifi::detect_wifi_iface() const {
 
 bool KoboPowerWifi::enable_wifi_hw() {
     state_ = WifiState::Enabling;
-    run_cmd({"rfkill", "unblock", "wifi"});
-    if (run_cmd({"ip", "link", "set", wifi_iface_, "up"}) != 0) {
+    if (wifi_iface_.empty()) wifi_iface_ = detect_wifi_iface();
+
+    const char* wifi_mod = std::getenv("WIFI_MODULE");
+    const bool is_wmt = path_exists("/dev/wmtWifi") ||
+                        (wifi_mod && std::strcmp(wifi_mod, "wlan_drv_gen4m") == 0);
+    if (is_wmt && path_exists("/dev/wmtWifi")) {
+        std::ofstream wmt("/dev/wmtWifi");
+        if (wmt) {
+            wmt << "1\n";
+            wmt.flush();
+            std::fprintf(stderr, "[KoboWifi] wrote 1 to /dev/wmtWifi\n");
+        }
+        for (int i = 0; i < 15; ++i) {
+            if (path_exists("/sys/class/net/" + wifi_iface_)) break;
+            usleep(100000);
+        }
+    }
+
+    (void)run_cmd({"rfkill", "unblock", "wifi"});
+
+    int up_rc = run_cmd({"ifconfig", wifi_iface_, "up"});
+    if (up_rc != 0) {
+        up_rc = run_cmd({"ip", "link", "set", wifi_iface_, "up"});
+    }
+    if (up_rc != 0) {
+        std::fprintf(stderr, "[KoboWifi] failed to bring %s up (rc=%d)\n",
+                     wifi_iface_.c_str(), up_rc);
         state_ = WifiState::Error;
         return false;
     }
-    run_cmd({"wpa_supplicant", "-B", "-i", wifi_iface_, "-c", "/etc/wpa_supplicant/wpa_supplicant.conf"});
-    run_cmd({"dhcpcd", "-n", "-t", "10", wifi_iface_});
+
+    if (run_cmd({"pidof", "wpa_supplicant"}) != 0) {
+        std::string conf = find_wpa_supplicant_conf();
+        int wpa_rc = run_cmd({"wpa_supplicant", "-D", "nl80211", "-i", wifi_iface_,
+                              "-c", conf, "-C", "/var/run/wpa_supplicant", "-B"});
+        if (wpa_rc != 0) {
+            wpa_rc = run_cmd({"wpa_supplicant", "-D", "wext", "-i", wifi_iface_,
+                              "-c", conf, "-C", "/var/run/wpa_supplicant", "-B"});
+        }
+        std::fprintf(stderr, "[KoboWifi] wpa_supplicant(%s, %s) rc=%d\n",
+                     wifi_iface_.c_str(), conf.c_str(), wpa_rc);
+        usleep(500000);
+    }
+
+    obtain_dhcp_ip(wifi_iface_);
     state_ = WifiState::Connected;
+    std::string ip = ip_address();
+    std::fprintf(stderr, "[KoboWifi] enable_wifi_hw done iface=%s ip='%s'\n",
+                 wifi_iface_.c_str(), ip.c_str());
     return true;
 }
 
 void KoboPowerWifi::disable_wifi_hw() {
     state_ = WifiState::Disabling;
-    run_cmd({"killall", "-TERM", "dhcpcd"});
-    run_cmd({"killall", "-TERM", "wpa_supplicant"});
-    run_cmd({"ip", "link", "set", wifi_iface_, "down"});
-    run_cmd({"rfkill", "block", "wifi"});
+    (void)run_cmd({"killall", "-TERM", "dhcpcd"});
+    (void)run_cmd({"killall", "-TERM", "udhcpc"});
+    (void)run_cmd({"killall", "-TERM", "wpa_supplicant"});
+    if (run_cmd({"ifconfig", wifi_iface_, "down"}) != 0) {
+        (void)run_cmd({"ip", "link", "set", wifi_iface_, "down"});
+    }
+    if (path_exists("/dev/wmtWifi")) {
+        std::ofstream wmt("/dev/wmtWifi");
+        if (wmt) {
+            wmt << "0\n";
+            wmt.flush();
+        }
+    }
+    (void)run_cmd({"rfkill", "block", "wifi"});
     connected_ssid_.clear();
     state_ = WifiState::Off;
 }
@@ -153,13 +259,18 @@ void KoboPowerWifi::tick(uint64_t now_ms) {
 
 std::string KoboPowerWifi::ip_address() const {
     if (state_ == WifiState::Off) return "";
-    std::string out = run_cmd_capture({"ip", "-4", "addr", "show", wifi_iface_});
+    return get_ipv4_via_ifaddrs(wifi_iface_);
+}
+
+std::string KoboPowerWifi::connected_ssid() const {
+    if (!connected_ssid_.empty()) return connected_ssid_;
+    if (state_ == WifiState::Off) return "";
+    std::string out = run_cmd_capture({"wpa_cli", "-i", wifi_iface_, "status"});
     std::istringstream iss(out);
-    std::string tok;
-    while (iss >> tok) {
-        if (tok == "inet" && (iss >> tok)) {
-            auto slash = tok.find('/');
-            return (slash != std::string::npos) ? tok.substr(0, slash) : tok;
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (line.rfind("ssid=", 0) == 0 && line.size() > 5) {
+            return line.substr(5);
         }
     }
     return "";
@@ -234,12 +345,20 @@ bool KoboPowerWifi::connect(const std::string& ssid, const std::string& psk) {
     out.close();
     chmod(conf.c_str(), 0600);
 
-    run_cmd({"killall", "-TERM", "wpa_supplicant"});
-    if (run_cmd({"wpa_supplicant", "-B", "-i", wifi_iface_, "-c", conf}) != 0) {
+    (void)run_cmd({"killall", "-TERM", "wpa_supplicant"});
+    usleep(200000);
+    int wpa_rc = run_cmd({"wpa_supplicant", "-D", "nl80211", "-i", wifi_iface_,
+                          "-c", conf, "-C", "/var/run/wpa_supplicant", "-B"});
+    if (wpa_rc != 0) {
+        wpa_rc = run_cmd({"wpa_supplicant", "-D", "wext", "-i", wifi_iface_,
+                          "-c", conf, "-C", "/var/run/wpa_supplicant", "-B"});
+    }
+    if (wpa_rc != 0) {
+        std::fprintf(stderr, "[KoboWifi] connect wpa_supplicant failed rc=%d\n", wpa_rc);
         state_ = WifiState::Error;
         return false;
     }
-    run_cmd({"dhcpcd", "-n", "-t", "10", wifi_iface_});
+    obtain_dhcp_ip(wifi_iface_);
     connected_ssid_ = ssid;
     state_ = WifiState::Connected;
     return true;

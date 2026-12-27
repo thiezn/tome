@@ -1,6 +1,9 @@
 #!/bin/sh
-# Tome standalone chroot launcher for Kobo Libra Colour (MT8113)
+# Tome standalone direct ld-linux launcher for Kobo Libra Colour (MT8113)
 # Preserves existing KOReader installation, Plato, and user EPUB files.
+# Runs Tome with its own bundled ARMv7 glibc/libs while keeping Kobo's rootfs
+# visible so native system daemons (wpa_supplicant, dhcpcd, bluetoothctl, etc.)
+# run directly against stock Kobo libraries.
 
 set -u
 
@@ -9,7 +12,7 @@ TOME_BIN="${TOME_DIR}/bin/tome"
 TOME_LIB="${TOME_DIR}/lib"
 TOME_DATA="${TOME_DIR}/data"
 LOG_FILE="${TOME_DIR}/tome.log"
-CHROOT_DIR="/tmp/tome_root"
+TOME_RUNTIME="/tmp/tome_runtime"
 
 # Detach from parent signals so stopping nickel does not kill this launcher.
 trap '' HUP
@@ -18,7 +21,6 @@ on_launcher_term() {
     if [ "${TOME_SUSPEND_NICKEL:-0}" = "1" ]; then
         killall -CONT nickel hindenburg sickel fickel adobehost foxitpdf iink 2>/dev/null || true
     fi
-    cleanup_mounts
     exit 0
 }
 trap on_launcher_term TERM INT
@@ -43,15 +45,7 @@ if [ -n "${NICKEL_PID}" ] && [ -r "/proc/${NICKEL_PID}/environ" ]; then
     export $(grep -sE '^(INTERFACE|WIFI_MODULE|DBUS_SESSION_BUS_ADDRESS|NICKEL_HOME|LANG|PLATFORM)=' "/proc/${NICKEL_PID}/environ" | tr '\0' '\n' 2>/dev/null || true)
 fi
 
-mkdir -p "${TOME_DATA}" "${CHROOT_DIR}/dev" "${CHROOT_DIR}/proc" "${CHROOT_DIR}/sys" \
-         "${CHROOT_DIR}/tmp" "${CHROOT_DIR}/run" "${CHROOT_DIR}/mnt/onboard" \
-         "${CHROOT_DIR}/bin" "${CHROOT_DIR}/lib" "${CHROOT_DIR}/etc"
-
-cleanup_mounts() {
-    for m in mnt/onboard run tmp sys proc dev; do
-        umount -l "${CHROOT_DIR}/${m}" 2>/dev/null || true
-    done
-}
+mkdir -p "${TOME_DATA}" "${TOME_RUNTIME}/bin" "${TOME_RUNTIME}/lib"
 
 # Stop or suspend stock nickel UI cleanly while keeping kernel drivers and dbus/bluez alive.
 # Set TOME_SUSPEND_NICKEL=1 to use SIGSTOP/SIGCONT instead of kill-and-restart.
@@ -78,63 +72,54 @@ else
     fi
 fi
 
-# Bind-mount kernel/device interfaces and onboard book partition into minimal runtime root.
-mount --rbind /dev "${CHROOT_DIR}/dev" 2>/dev/null || mount -o bind /dev "${CHROOT_DIR}/dev"
-mount -t proc proc "${CHROOT_DIR}/proc" 2>/dev/null || true
-mount -o bind /sys "${CHROOT_DIR}/sys" 2>/dev/null || true
-mount -o bind /tmp "${CHROOT_DIR}/tmp" 2>/dev/null || true
-mount -o bind /run "${CHROOT_DIR}/run" 2>/dev/null || true
-mount -o bind /mnt/onboard "${CHROOT_DIR}/mnt/onboard"
-
-# Copy binary and bundled ARMv7 libs into tmpfs chroot (log disk usage if anything fails).
-df -h /tmp
-cp -f "${TOME_BIN}" "${CHROOT_DIR}/bin/tome" || echo "WARN: failed copying tome binary"
-chmod +x "${CHROOT_DIR}/bin/tome"
-
-# Copy bundled ARMv7 libs and optional SSH (dropbear) binaries into tmpfs chroot
+# Copy bundled ARMv7 libs and helper binaries into tmpfs runtime
 # (onboard FAT32 may be mounted noexec).
+df -h /tmp
 if [ -d "${TOME_LIB}" ]; then
-    cp -rf "${TOME_LIB}/"* "${CHROOT_DIR}/lib/" || echo "WARN: failed copying shared libs"
+    cp -rf "${TOME_LIB}/"* "${TOME_RUNTIME}/lib/" || echo "WARN: failed copying shared libs"
+fi
+if [ -f "${TOME_RUNTIME}/lib/ld-linux-armhf.so.3" ]; then
+    chmod +x "${TOME_RUNTIME}/lib/ld-linux-armhf.so.3" || true
 fi
 for helper in dropbear dropbearkey scp; do
     if [ -f "${TOME_DIR}/bin/${helper}" ]; then
-        cp -f "${TOME_DIR}/bin/${helper}" "${CHROOT_DIR}/bin/${helper}" || echo "WARN: failed copying ${helper}"
-        chmod +x "${CHROOT_DIR}/bin/${helper}" || true
+        cp -f "${TOME_DIR}/bin/${helper}" "${TOME_RUNTIME}/bin/${helper}" || echo "WARN: failed copying ${helper}"
+        chmod +x "${TOME_RUNTIME}/bin/${helper}" || true
     fi
 done
 
-# Copy minimal TLS CA certs, DNS config, shell & SSH auth files into chroot.
-[ -f /etc/resolv.conf ] && cp -f /etc/resolv.conf "${CHROOT_DIR}/etc/resolv.conf"
-for f in passwd group shadow; do
-    [ -f "/etc/${f}" ] && cp -f "/etc/${f}" "${CHROOT_DIR}/etc/${f}" 2>/dev/null || true
-done
-if [ -x /bin/busybox ]; then
-    cp -f /bin/busybox "${CHROOT_DIR}/bin/busybox" 2>/dev/null || true
-    chmod +x "${CHROOT_DIR}/bin/busybox" 2>/dev/null || true
-fi
-if [ ! -e "${CHROOT_DIR}/bin/sh" ] && [ -x /bin/sh ]; then
-    cp -f /bin/sh "${CHROOT_DIR}/bin/sh" 2>/dev/null || true
-    chmod +x "${CHROOT_DIR}/bin/sh" 2>/dev/null || true
-fi
+# Sync SSH authorized_keys for dropbear running on the real rootfs.
 if [ -f "${TOME_DIR}/ssh/authorized_keys" ]; then
-    mkdir -p "${CHROOT_DIR}/root/.ssh"
-    cp -f "${TOME_DIR}/ssh/authorized_keys" "${CHROOT_DIR}/root/.ssh/authorized_keys"
-    chmod 700 "${CHROOT_DIR}/root/.ssh"
-    chmod 600 "${CHROOT_DIR}/root/.ssh/authorized_keys"
+    mkdir -p /root/.ssh
+    cp -f "${TOME_DIR}/ssh/authorized_keys" /root/.ssh/authorized_keys
+    chmod 700 /root/.ssh
+    chmod 600 /root/.ssh/authorized_keys
 fi
-if [ -d /etc/ssl ]; then
-    mkdir -p "${CHROOT_DIR}/etc/ssl"
-    cp -rf /etc/ssl/* "${CHROOT_DIR}/etc/ssl/" 2>/dev/null || true
-fi
+
+# Keep stock rootfs paths clean so child processes (wpa_supplicant, dhcpcd,
+# udhcpc, bluetoothctl, hciconfig, ifconfig, dropbear) use Kobo's native libs.
+export PATH="${TOME_RUNTIME}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+unset LD_LIBRARY_PATH
+
+LD_LOADER="${TOME_RUNTIME}/lib/ld-linux-armhf.so.3"
 
 while true; do
-    cp -f "${TOME_BIN}" "${CHROOT_DIR}/bin/tome" || echo "WARN: failed copying tome binary"
-    chmod +x "${CHROOT_DIR}/bin/tome"
+    cp -f "${TOME_BIN}" "${TOME_RUNTIME}/bin/tome" || echo "WARN: failed copying tome binary"
+    chmod +x "${TOME_RUNTIME}/bin/tome"
 
-    echo "Starting chroot /bin/tome ..."
-    LD_LIBRARY_PATH="/lib:/usr/lib" chroot "${CHROOT_DIR}" \
-        /bin/tome --library-dir /mnt/onboard --data-dir /mnt/onboard/.adds/tome/data \
-        --fonts-dir /mnt/onboard/.adds/tome/fonts
+    if [ -x "${LD_LOADER}" ]; then
+        echo "Starting direct ld-linux ${TOME_RUNTIME}/bin/tome ..."
+        "${LD_LOADER}" --library-path "${TOME_RUNTIME}/lib" \
+            "${TOME_RUNTIME}/bin/tome" \
+            --library-dir /mnt/onboard --data-dir /mnt/onboard/.adds/tome/data \
+            --fonts-dir /mnt/onboard/.adds/tome/fonts
+    else
+        echo "WARN: ${LD_LOADER} missing; running with LD_LIBRARY_PATH"
+        LD_LIBRARY_PATH="${TOME_RUNTIME}/lib:/lib:/usr/lib" \
+            "${TOME_RUNTIME}/bin/tome" \
+            --library-dir /mnt/onboard --data-dir /mnt/onboard/.adds/tome/data \
+            --fonts-dir /mnt/onboard/.adds/tome/fonts
+    fi
     EXIT_CODE=$?
     echo "Tome exited with code ${EXIT_CODE}"
 
@@ -147,7 +132,6 @@ while true; do
 done
 
 sync
-cleanup_mounts
 
 if [ "${EXIT_CODE}" -eq 42 ]; then
     echo "Reboot requested (exit 42)"

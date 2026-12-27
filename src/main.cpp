@@ -9,6 +9,10 @@
 #include "hal/mock/sdl_display.hpp"
 #endif
 
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+
 #include <chrono>
 #include <csignal>
 #include <filesystem>
@@ -399,6 +403,9 @@ int dump_screenshots(const std::string& out_dir_str) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef __linux__
+    prctl(PR_SET_NAME, "tome", 0, 0, 0);
+#endif
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
 

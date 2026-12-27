@@ -214,7 +214,15 @@ void App::load_settings() {
     orientation_lock_ = static_cast<hal::OrientationLock>(
         std::clamp(std::stoi(db_.get_setting("orientation_lock", "0")), 0, 2));
     screen_rotation_ = std::stoi(db_.get_setting("screen_rotation", "0"));
-    auto_rotation_ = (db_.get_setting("auto_rotation", "0") == "1");
+    auto_rotation_ = (db_.get_setting("auto_rotation", "1") == "1");
+    // One-time migration for existing DBs where auto_rotation defaulted to 0 before accel support existed.
+    if (db_.get_setting("auto_rotation_v2", "").empty()) {
+        if (screen_rotation_ == 0 && orientation_lock_ == hal::OrientationLock::Unlocked) {
+            auto_rotation_ = true;
+            db_.set_setting("auto_rotation", "1");
+        }
+        db_.set_setting("auto_rotation_v2", "1");
+    }
     apply_rotation(screen_rotation_);
 
     status_bar_visible_ = (db_.get_setting("reader_status_bar", "1") != "0");
@@ -282,6 +290,7 @@ void App::save_settings() {
     db_.set_setting("orientation_lock", std::to_string(static_cast<int>(orientation_lock_)));
     db_.set_setting("screen_rotation", std::to_string(screen_rotation_));
     db_.set_setting("auto_rotation", auto_rotation_ ? "1" : "0");
+    db_.set_setting("auto_rotation_v2", "1");
     db_.set_setting("reader_status_bar", status_bar_visible_ ? "1" : "0");
     if (!layout_cfg_.font_name.empty()) {
         db_.set_setting("default_font_name", layout_cfg_.font_name);
@@ -670,8 +679,12 @@ void App::toggle_wifi() {
 
 void App::toggle_bluetooth() {
     bool next = !bluetooth_.is_powered();
-    bluetooth_.set_powered(next);
-    show_toast(next ? "Bluetooth ON" : "Bluetooth OFF");
+    bool ok = bluetooth_.set_powered(next);
+    if (next) {
+        show_toast(ok ? "Bluetooth ON" : "Bluetooth failed");
+    } else {
+        show_toast("Bluetooth OFF");
+    }
 }
 
 void App::set_orientation_lock(hal::OrientationLock lock) {
@@ -968,6 +981,29 @@ void App::handle_event(const hal::InputEvent& ev) {
                                              thickness, color);
             }
             stylus_active_ = false;
+        }
+        return;
+    }
+
+    if (ev.type == hal::InputEventType::OrientationChanged) {
+        if (sleeping_ || busy_ || !auto_rotation_) return;
+        const int target_deg = ev.orientation_deg;
+        if (target_deg != 0 && target_deg != 90 && target_deg != 180 && target_deg != 270) {
+            return;
+        }
+        if (orientation_lock_ == hal::OrientationLock::Portrait &&
+            target_deg != 0 && target_deg != 180) {
+            return;
+        }
+        if (orientation_lock_ == hal::OrientationLock::Landscape &&
+            target_deg != 90 && target_deg != 270) {
+            return;
+        }
+        int fb_deg = (((display_.fb_rotate() & 3) - 1 + 4) % 4) * 90;
+        int desired_rot = (target_deg - fb_deg + 360) % 360;
+        if (desired_rot != screen_rotation_) {
+            apply_rotation(desired_rot);
+            render();
         }
         return;
     }

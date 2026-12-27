@@ -2,12 +2,14 @@
 
 #include "hal/kobo/kobo_hal.hpp"
 
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <set>
 #include <sstream>
 #include <vector>
 
@@ -26,6 +28,11 @@ bool is_valid_mac(const std::string& mac) {
     return true;
 }
 
+bool is_exec(const char* path) {
+    struct stat st{};
+    return stat(path, &st) == 0 && (st.st_mode & S_IXUSR);
+}
+
 int run_bt(const std::vector<std::string>& args) {
     pid_t pid = fork();
     if (pid < 0) return -1;
@@ -40,6 +47,15 @@ int run_bt(const std::vector<std::string>& args) {
     int status = 0;
     if (waitpid(pid, &status, 0) < 0) return -1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+void spawn_bt_daemon(const char* path) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        execl(path, path, nullptr);
+        _exit(127);
+    }
 }
 
 std::string run_bt_capture(const std::vector<std::string>& args) {
@@ -95,33 +111,75 @@ std::vector<BtDevice> parse_devices(const std::string& text) {
     return result;
 }
 
+std::set<std::string> connected_macs() {
+    std::set<std::string> macs;
+    for (const auto& d : parse_devices(run_bt_capture({"bluetoothctl", "devices", "Connected"}))) {
+        macs.insert(d.mac);
+    }
+    return macs;
+}
+
 }  // namespace
 
 bool KoboBluetooth::is_powered() const {
     std::string out = run_bt_capture({"bluetoothctl", "show"});
-    return out.find("Powered: yes") != std::string::npos;
+    if (out.find("Powered: yes") != std::string::npos) return true;
+    if (out.find("Powered: no") != std::string::npos) return false;
+
+    std::string hci = run_bt_capture({"hciconfig", "hci0"});
+    return hci.find("UP RUNNING") != std::string::npos;
 }
 
 bool KoboBluetooth::set_powered(bool on) {
     if (on) {
-        run_bt({"rfkill", "unblock", "bluetooth"});
-        return run_bt({"bluetoothctl", "power", "on"}) == 0;
+        (void)run_bt({"rfkill", "unblock", "bluetooth"});
+        if (run_bt({"pidof", "bluetoothd"}) != 0) {
+            for (const char* daemon : {
+                     "/usr/libexec/bluetooth/bluetoothd",
+                     "/usr/sbin/bluetoothd",
+                     "/usr/bin/bluetoothd",
+                 }) {
+                if (is_exec(daemon)) {
+                    std::fprintf(stderr, "[KoboBt] starting %s\n", daemon);
+                    spawn_bt_daemon(daemon);
+                    usleep(300000);
+                    break;
+                }
+            }
+        }
+        (void)run_bt({"hciconfig", "hci0", "up"});
+        if (run_bt({"bluetoothctl", "power", "on"}) != 0) {
+            usleep(300000);
+            (void)run_bt({"bluetoothctl", "power", "on"});
+        }
+        bool powered = is_powered();
+        std::fprintf(stderr, "[KoboBt] set_powered(1) -> %d\n", powered ? 1 : 0);
+        return powered;
     }
-    run_bt({"bluetoothctl", "power", "off"});
-    run_bt({"rfkill", "block", "bluetooth"});
-    return true;
+
+    (void)run_bt({"bluetoothctl", "power", "off"});
+    (void)run_bt({"hciconfig", "hci0", "down"});
+    (void)run_bt({"rfkill", "block", "bluetooth"});
+    bool powered = is_powered();
+    std::fprintf(stderr, "[KoboBt] set_powered(0) -> powered=%d\n", powered ? 1 : 0);
+    return !powered;
 }
 
 std::vector<BtDevice> KoboBluetooth::scan(int timeout_sec) {
     int t = std::clamp(timeout_sec, 1, 30);
-    run_bt({"bluetoothctl", "--timeout", std::to_string(t), "scan", "on"});
-    return parse_devices(run_bt_capture({"bluetoothctl", "devices"}));
+    (void)run_bt({"bluetoothctl", "--timeout", std::to_string(t), "scan", "on"});
+    auto list = parse_devices(run_bt_capture({"bluetoothctl", "devices"}));
+    auto conn = connected_macs();
+    for (auto& d : list) {
+        if (conn.count(d.mac) > 0) d.connected = true;
+    }
+    return list;
 }
 
 bool KoboBluetooth::pair_and_connect(const std::string& mac) {
     if (!is_valid_mac(mac)) return false;
-    run_bt({"bluetoothctl", "pair", mac});
-    run_bt({"bluetoothctl", "trust", mac});
+    (void)run_bt({"bluetoothctl", "pair", mac});
+    (void)run_bt({"bluetoothctl", "trust", mac});
     return run_bt({"bluetoothctl", "connect", mac}) == 0;
 }
 
@@ -132,7 +190,11 @@ bool KoboBluetooth::disconnect(const std::string& mac) {
 
 std::vector<BtDevice> KoboBluetooth::known_devices() const {
     auto list = parse_devices(run_bt_capture({"bluetoothctl", "devices", "Paired"}));
-    for (auto& d : list) d.paired = true;
+    auto conn = connected_macs();
+    for (auto& d : list) {
+        d.paired = true;
+        if (conn.count(d.mac) > 0) d.connected = true;
+    }
     return list;
 }
 

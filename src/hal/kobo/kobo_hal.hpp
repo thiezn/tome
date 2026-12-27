@@ -108,6 +108,7 @@ private:
         bool is_touch = false;
         bool is_stylus = false;
         bool is_bt_hid = false;
+        bool is_accel = false;
         bool uses_tracking_id = false;
         bool uses_btn_touch = false;
         int current_slot = 0;
@@ -194,7 +195,7 @@ public:
 
     WifiState wifi_state() const override { return state_; }
     std::string ip_address() const override;
-    std::string connected_ssid() const override { return connected_ssid_; }
+    std::string connected_ssid() const override;
     std::vector<WifiNetwork> scan_networks() override;
     bool connect(const std::string& ssid, const std::string& psk) override;
 
