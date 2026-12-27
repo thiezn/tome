@@ -265,6 +265,8 @@ def main() -> int:
                         help="Optional directory of ARM shared libraries to bundle.")
     parser.add_argument("--dropbear-dir", type=Path, default=REPO_ROOT / "dist" / "kobo-bin",
                         help="Directory to cache/load built Dropbear ARMv7hf binaries.")
+    parser.add_argument("--fonts-dir", type=Path, default=REPO_ROOT / "fonts",
+                        help="Directory of custom fonts (.ttf/.otf) to deploy to .adds/tome/fonts/.")
     parser.add_argument("--skip-dropbear", action="store_true",
                         help="Skip building and installing Dropbear SSH binaries.")
     parser.add_argument("--rebuild-dropbear", action="store_true",
@@ -301,6 +303,24 @@ def main() -> int:
             file=sys.stderr,
         )
         return 2
+
+    def collect_font_files(fonts_root: Path) -> list[Path]:
+        if not fonts_root.is_dir():
+            return []
+        return sorted(
+            p for p in fonts_root.rglob("*")
+            if p.is_file() and p.suffix.lower() in (".ttf", ".otf")
+        )
+
+    font_files = collect_font_files(args.fonts_dir)
+    if args.fonts_dir.is_dir():
+        has_libron = any(p.name == "KF_Libron-Regular.ttf" for p in font_files)
+        if not has_libron:
+            print(f"[WARN] Default font KF_Libron-Regular.ttf not found under {args.fonts_dir}",
+                  file=sys.stderr)
+        print(f"[FONTS] Found {len(font_files)} font file(s) in {args.fonts_dir}")
+    else:
+        print(f"[WARN] Fonts directory not found: {args.fonts_dir}", file=sys.stderr)
 
     out_tgz = args.out_dir / "KoboRoot.tgz"
     tgz_hash = build_kobo_root_tgz(out_tgz, tome_sh)
@@ -364,6 +384,12 @@ def main() -> int:
             if lib_file.is_file():
                 rel = f".adds/tome/lib/{lib_file.name}"
                 safe_copy_verify(lib_file, target / rel, rel, args.dry_run, mode=0o755)
+
+    # Sync custom fonts preserving subfolder layout (SHA-256 skips unchanged files).
+    for font_file in font_files:
+        rel_sub = font_file.relative_to(args.fonts_dir).as_posix()
+        rel = f".adds/tome/fonts/{rel_sub}"
+        safe_copy_verify(font_file, target / rel, rel, args.dry_run, mode=0o644)
 
     # Stage standard KoboRoot.tgz for safe system update.
     safe_copy_verify(out_tgz, target / ".kobo" / "KoboRoot.tgz",

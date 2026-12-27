@@ -788,8 +788,11 @@ void test_settings_display_controls() {
     CHECK(tap_settings_tag(app, input, "disp_warmth_plus", 300));
     CHECK(light.warmth() == std::min(100, w0 + 10));
 
-    CHECK(tap_settings_tag(app, input, "disp_font_fam_2", 400));
-    CHECK(app.layout_config().body_font == tome::render::FontFamily::Mono);
+    std::string font_before = app.layout_config().font_name;
+    CHECK(tap_settings_tag(app, input, "disp_font_fam_plus", 400));
+    CHECK(app.layout_config().font_name != font_before);
+    CHECK(tap_settings_tag(app, input, "disp_font_fam_minus", 450));
+    CHECK(app.layout_config().font_name == font_before);
 
     float fs0 = app.layout_config().font_size_pt;
     CHECK(tap_settings_tag(app, input, "disp_font_size_plus", 500));
@@ -970,6 +973,101 @@ void test_settings_interface_hotspots() {
     fs::remove_all(dir);
 }
 
+void test_custom_fonts_status_bar_and_rotation() {
+    fs::path dir = make_temp_dir("fonts_status_rot");
+    fs::path book = dir / "chapter_book.md";
+    {
+        std::ofstream f(book);
+        f << "# Chapter One\n\n";
+        for (int i = 0; i < 60; ++i) {
+            f << "This is paragraph " << i
+              << " of a synthetic book testing pagination counts and the bottom status bar.\n\n";
+        }
+    }
+
+    tome::hal::mock::MockDisplay disp(1264, 1680, 300);
+    tome::hal::mock::MockInput input;
+    tome::hal::mock::MockFrontlight light;
+    tome::hal::mock::MockPowerWifi wifi;
+    tome::hal::mock::MockBluetooth bt;
+    wifi.set_battery(73, false);
+
+    tome::ui::AppConfig cfg;
+    cfg.library_dir = dir.string();
+    cfg.data_dir = (dir / "data").string();
+    cfg.fonts_dir = (fs::current_path() / "fonts").string();
+    cfg.initial_book = book.string();
+
+    tome::ui::App app(disp, input, light, wifi, bt, cfg);
+    CHECK(app.init());
+
+    // Custom fonts loaded from fonts/ with KF Libron (KF_Libron-Regular.ttf) as default.
+    if (fs::is_directory(cfg.fonts_dir)) {
+        CHECK(app.fonts().has_family("KF Libron"));
+        CHECK(app.fonts().has_family("JetBrains Mono NL"));
+        CHECK(app.layout_config().font_name == "KF Libron");
+    }
+
+    // Bottom status bar format: <chapter name> - <battery>%, <left> / <read> / <total>
+    CHECK(app.is_status_bar_visible() == true);
+    std::string bar = app.reader_status_bar_text();
+    CHECK(bar.find("73%") != std::string::npos);
+    CHECK(bar.find(" / 1 / ") != std::string::npos);
+
+    // Tapping bottom center zone toggles status bar off, then back on.
+    app.render();
+    int h = disp.height();
+    int w = disp.width();
+    input.push_tap(w / 2, h - 40, 100, 40);
+    tome::hal::InputEvent ev;
+    while (input.poll_event(ev, 0)) app.handle_event(ev);
+    CHECK(app.is_status_bar_visible() == false);
+
+    input.push_tap(w / 2, h - 40, 200, 40);
+    while (input.poll_event(ev, 0)) app.handle_event(ev);
+    CHECK(app.is_status_bar_visible() == true);
+
+    // Bottom-right corner hotspot still takes priority over status bar toggle.
+    int b0 = light.brightness();
+    input.push_tap(w - 20, h - 20, 300, 40);
+    while (input.poll_event(ev, 0)) app.handle_event(ev);
+    CHECK(light.brightness() == std::min(100, b0 + 10));
+    CHECK(app.is_status_bar_visible() == true);
+
+    // Rotation swaps display & gesture viewport dimensions cleanly and updates page counts.
+    app.set_screen_rotation(90, false);
+    CHECK(disp.width() == 1680 && disp.height() == 1264);
+    CHECK(app.gestures().config().width == 1680 && app.gestures().config().height == 1264);
+
+    // In 90° landscape, tapping bottom center toggles status bar using rotated height (1264).
+    input.push_tap(1680 / 2, 1264 - 30, 400, 40);
+    while (input.poll_event(ev, 0)) app.handle_event(ev);
+    CHECK(app.is_status_bar_visible() == false);
+
+    // In 90° landscape, left 30% of 1680 -> PrevPage, right 30% of 1680 -> NextPage.
+    tome::hal::UiAction act_right;
+    app.gestures().process({tome::hal::InputEventType::TouchDown, 1500, 600, 0,
+                            tome::hal::KeyCode::Unknown, 0, 500});
+    act_right = app.gestures().process({tome::hal::InputEventType::TouchUp, 1500, 600, 0,
+                                        tome::hal::KeyCode::Unknown, 0, 540});
+    CHECK(act_right.type == tome::hal::UiActionType::NextPage);
+
+    app.set_screen_rotation(0, false);
+    CHECK(disp.width() == 1264 && disp.height() == 1680);
+
+    // Physical Kobo Libra Colour buttons (KEY_F23=193 top, KEY_F24=194 bottom) adapt to rotation.
+    CHECK(tome::hal::map_kobo_physical_key(194, 0) == tome::hal::KeyCode::PageNext);
+    CHECK(tome::hal::map_kobo_physical_key(193, 0) == tome::hal::KeyCode::PagePrev);
+    CHECK(tome::hal::map_kobo_physical_key(194, 90) == tome::hal::KeyCode::PagePrev);
+    CHECK(tome::hal::map_kobo_physical_key(193, 90) == tome::hal::KeyCode::PageNext);
+    CHECK(tome::hal::map_kobo_physical_key(194, 180) == tome::hal::KeyCode::PagePrev);
+    CHECK(tome::hal::map_kobo_physical_key(193, 180) == tome::hal::KeyCode::PageNext);
+    CHECK(tome::hal::map_kobo_physical_key(194, 270) == tome::hal::KeyCode::PageNext);
+    CHECK(tome::hal::map_kobo_physical_key(193, 270) == tome::hal::KeyCode::PagePrev);
+
+    fs::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -984,6 +1082,7 @@ int main() {
     run_test("settings_display_controls", test_settings_display_controls);
     run_test("settings_connectivity_and_ssh", test_settings_connectivity_and_ssh);
     run_test("settings_interface_hotspots", test_settings_interface_hotspots);
+    run_test("custom_fonts_status_bar_and_rotation", test_custom_fonts_status_bar_and_rotation);
 
     std::cout << "\nSummary: " << g_passed << " test groups passed, " << g_failed << " assertions failed.\n";
     return g_failed == 0 ? 0 : 1;

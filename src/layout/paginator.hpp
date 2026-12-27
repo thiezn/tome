@@ -20,6 +20,7 @@ struct LayoutConfig {
     int margin_top = 96;
     int margin_bottom = 96;
     render::FontFamily body_font = render::FontFamily::Serif;
+    std::string font_name;  // Custom family name (e.g. "KF Libron"); empty uses body_font enum
     float font_size_pt = 12.0f;
     int dpi = 300;
     float line_height = 1.42f;
@@ -35,6 +36,7 @@ struct LayoutConfig {
 struct PlacedSpan {
     std::string text;
     render::FontFamily family = render::FontFamily::Serif;
+    std::string family_name;
     render::FontStyle style = render::FontStyle::Regular;
     int size_px = 24;
     float x = 0.0f;
@@ -82,12 +84,14 @@ public:
                             std::size_t page_idx, std::size_t total_pages,
                             uint32_t bg_color = 0x00FFFFFFu,
                             uint32_t fg_color = 0x00141414u,
-                            uint32_t muted_color = 0x00666666u);
+                            uint32_t muted_color = 0x00666666u,
+                            bool draw_footer = true);
 
 private:
     struct LayoutItem {
         std::string text;
         render::FontFamily family = render::FontFamily::Serif;
+        std::string family_name;
         render::FontStyle style = render::FontStyle::Regular;
         int size_px = 24;
         float width = 0.0f;

@@ -66,6 +66,7 @@ void App::wire_settings_callbacks() {
     cbs.on_step_warmth = [this](int delta) { step_warmth(delta); };
     cbs.on_set_font_size = [this](float pt) { set_font_size(pt); };
     cbs.on_set_font_family = [this](render::FontFamily fam) { set_font_family(fam); };
+    cbs.on_set_font_name = [this](const std::string& name) { set_font_name(name); };
     cbs.on_set_dark_mode = [this](bool dark) {
         display_.set_dark_mode(dark);
         save_current_book_state();
@@ -108,6 +109,11 @@ void App::wire_settings_callbacks() {
     cbs.on_toast = [this](const std::string& msg) { show_toast(msg); };
     cbs.get_font_size_pt = [this]() { return layout_cfg_.font_size_pt; };
     cbs.get_font_family = [this]() { return layout_cfg_.body_font; };
+    cbs.get_font_name = [this]() {
+        return layout_cfg_.font_name.empty()
+                   ? std::string(render::FontManager::family_name(layout_cfg_.body_font))
+                   : layout_cfg_.font_name;
+    };
     cbs.get_orientation_lock = [this]() { return orientation_lock_; };
     cbs.get_rotation_deg = [this]() { return screen_rotation_; };
     cbs.get_auto_rotation = [this]() { return auto_rotation_; };
@@ -125,9 +131,20 @@ void App::set_view(AppView v) {
 
 bool App::init() {
     if (!fonts_.init()) return false;
-    paginator_ = std::make_unique<layout::Paginator>(fonts_);
 
     std::error_code ec;
+    std::string fdir = config_.fonts_dir;
+    if (fdir.empty() && std::filesystem::is_directory("fonts", ec)) {
+        fdir = "fonts";
+    }
+    if (!fdir.empty()) {
+        int loaded_fonts = fonts_.load_fonts_dir(fdir);
+        std::fprintf(stderr, "[Tome] loaded %d custom font face(s) from '%s'\n",
+                     loaded_fonts, fdir.c_str());
+    }
+
+    paginator_ = std::make_unique<layout::Paginator>(fonts_);
+
     std::filesystem::create_directories(config_.data_dir, ec);
     std::string db_path = (std::filesystem::path(config_.data_dir) / "tome.db").string();
     if (!db_.open(db_path)) return false;
@@ -187,8 +204,16 @@ void App::load_settings() {
         std::clamp(std::stoi(db_.get_setting("orientation_lock", "0")), 0, 2));
     screen_rotation_ = std::stoi(db_.get_setting("screen_rotation", "0"));
     auto_rotation_ = (db_.get_setting("auto_rotation", "0") == "1");
-    display_.set_rotation(screen_rotation_);
-    input_.set_rotation(screen_rotation_);
+    apply_rotation(screen_rotation_);
+
+    status_bar_visible_ = (db_.get_setting("reader_status_bar", "1") != "0");
+
+    std::string def_font = db_.get_setting("default_font_name", fonts_.default_body_font());
+    if (fonts_.has_family(def_font)) {
+        layout_cfg_.font_name = def_font;
+    } else {
+        layout_cfg_.font_name = fonts_.default_body_font();
+    }
 
     auto& st = settings_view_->state();
     st.wifi_idle_timeout_sec =
@@ -246,6 +271,10 @@ void App::save_settings() {
     db_.set_setting("orientation_lock", std::to_string(static_cast<int>(orientation_lock_)));
     db_.set_setting("screen_rotation", std::to_string(screen_rotation_));
     db_.set_setting("auto_rotation", auto_rotation_ ? "1" : "0");
+    db_.set_setting("reader_status_bar", status_bar_visible_ ? "1" : "0");
+    if (!layout_cfg_.font_name.empty()) {
+        db_.set_setting("default_font_name", layout_cfg_.font_name);
+    }
 
     const auto& st = settings_view_->state();
     db_.set_setting("wifi_idle_timeout_sec", std::to_string(st.wifi_idle_timeout_sec));
@@ -304,12 +333,19 @@ bool App::open_book(const std::string& path) {
     chapter_idx_ = 0;
     page_idx_ = 0;
 
+    layout_cfg_.font_name = db_.get_setting("default_font_name", fonts_.default_body_font());
+    if (!fonts_.has_family(layout_cfg_.font_name)) {
+        layout_cfg_.font_name = fonts_.default_body_font();
+    }
     library::ReadingState st;
     if (db_.load_reading_state(current_book_id_, st)) {
         chapter_idx_ = std::min(st.chapter_idx,
                                 doc_->chapter_count() > 0 ? doc_->chapter_count() - 1 : 0);
         page_idx_ = st.page_idx;
         layout_cfg_.body_font = static_cast<render::FontFamily>(std::clamp(st.font_family, 0, 2));
+        if (!st.font_name.empty() && fonts_.has_family(st.font_name)) {
+            layout_cfg_.font_name = st.font_name;
+        }
         layout_cfg_.font_size_pt = std::clamp(st.font_size_pt, 8.0f, 36.0f);
         layout_cfg_.line_height = std::clamp(st.line_height, 1.1f, 2.2f);
         layout_cfg_.margin_x = std::clamp(st.margin_x, 24, 240);
@@ -318,6 +354,7 @@ bool App::open_book(const std::string& path) {
     }
 
     repaginate_current_chapter();
+    rebuild_chapter_page_counts();
     if (page_idx_ >= chapter_page_count()) {
         page_idx_ = chapter_page_count() > 0 ? chapter_page_count() - 1 : 0;
     }
@@ -333,6 +370,7 @@ void App::save_current_book_state() {
     st.chapter_idx = chapter_idx_;
     st.page_idx = page_idx_;
     st.font_family = static_cast<int>(layout_cfg_.body_font);
+    st.font_name = layout_cfg_.font_name;
     st.font_size_pt = layout_cfg_.font_size_pt;
     st.line_height = layout_cfg_.line_height;
     st.margin_x = layout_cfg_.margin_x;
@@ -363,6 +401,9 @@ void App::repaginate_current_chapter() {
     if (chapter_idx_ >= doc_->chapter_count()) return;
 
     chapter_layout_ = paginator_->layout_chapter(doc_->chapter(chapter_idx_), layout_cfg_);
+    if (chapter_idx_ < chapter_page_counts_.size()) {
+        chapter_page_counts_[chapter_idx_] = std::max<std::size_t>(1, chapter_layout_.pages.size());
+    }
     if (current_book_id_ > 0) {
         auto blob = chapter_layout_.serialize_index();
         db_.save_pagination_cache(current_book_id_, chapter_idx_, layout_cfg_.hash_string(),
@@ -370,11 +411,126 @@ void App::repaginate_current_chapter() {
     }
 }
 
+void App::rebuild_chapter_page_counts() {
+    chapter_page_counts_.clear();
+    if (!doc_) return;
+    if (doc_->is_fixed_layout()) {
+        chapter_page_counts_.push_back(std::max<std::size_t>(1, doc_->fixed_page_count()));
+        return;
+    }
+    const std::size_t ch_count = doc_->chapter_count();
+    if (ch_count == 0) return;
+    chapter_page_counts_.assign(ch_count, 1);
+
+    const std::string lhash = layout_cfg_.hash_string();
+    const bool paginate_all = (ch_count <= 20);
+    std::size_t cur_pages = std::max<std::size_t>(1, chapter_layout_.pages.size());
+    if (chapter_idx_ < ch_count) {
+        chapter_page_counts_[chapter_idx_] = cur_pages;
+    }
+
+    // Measure chars-per-page from current chapter to estimate uncached chapters cheaply on large EPUBs.
+    std::size_t cur_chars = 0;
+    if (chapter_idx_ < ch_count) {
+        for (const auto& blk : doc_->chapter(chapter_idx_).blocks) {
+            for (const auto& sp : blk.spans) cur_chars += sp.text.size();
+        }
+    }
+    const std::size_t chars_per_page = std::max<std::size_t>(400, cur_chars / cur_pages);
+
+    for (std::size_t c = 0; c < ch_count; ++c) {
+        if (c == chapter_idx_) continue;
+        std::size_t cached_pages = 0;
+        std::vector<uint8_t> dummy;
+        if (current_book_id_ > 0 &&
+            db_.load_pagination_cache(current_book_id_, c, lhash, cached_pages, dummy) &&
+            cached_pages > 0) {
+            chapter_page_counts_[c] = cached_pages;
+            continue;
+        }
+        if (paginate_all && paginator_) {
+            auto layout = paginator_->layout_chapter(doc_->chapter(c), layout_cfg_);
+            std::size_t cnt = std::max<std::size_t>(1, layout.pages.size());
+            chapter_page_counts_[c] = cnt;
+            if (current_book_id_ > 0) {
+                db_.save_pagination_cache(current_book_id_, c, lhash, cnt, layout.serialize_index());
+            }
+        } else {
+            std::size_t ch_chars = 0;
+            for (const auto& blk : doc_->chapter(c).blocks) {
+                for (const auto& sp : blk.spans) ch_chars += sp.text.size();
+            }
+            chapter_page_counts_[c] =
+                std::max<std::size_t>(1, (ch_chars + chars_per_page - 1) / chars_per_page);
+        }
+    }
+}
+
+void App::compute_page_progress(std::size_t& pages_till_next_chapter,
+                                std::size_t& total_pages_read,
+                                std::size_t& total_pages) const {
+    pages_till_next_chapter = 0;
+    total_pages_read = 0;
+    total_pages = 0;
+    if (!doc_) return;
+
+    if (doc_->is_fixed_layout()) {
+        total_pages = doc_->fixed_page_count();
+        if (total_pages == 0) return;
+        total_pages_read = std::min(page_idx_ + 1, total_pages);
+        pages_till_next_chapter = (total_pages > total_pages_read) ? (total_pages - total_pages_read) : 0;
+        return;
+    }
+
+    const std::size_t cur_ch_pages = std::max<std::size_t>(1, chapter_page_counts_.empty()
+                                                                  ? chapter_layout_.pages.size()
+                                                                  : chapter_page_counts_[std::min(chapter_idx_, chapter_page_counts_.size() - 1)]);
+    const std::size_t cur_pg_1 = std::min(page_idx_ + 1, cur_ch_pages);
+    pages_till_next_chapter = (cur_ch_pages > cur_pg_1) ? (cur_ch_pages - cur_pg_1) : 0;
+
+    if (chapter_page_counts_.size() == doc_->chapter_count()) {
+        std::size_t before = 0;
+        for (std::size_t i = 0; i < chapter_page_counts_.size(); ++i) {
+            std::size_t cnt = std::max<std::size_t>(1, chapter_page_counts_[i]);
+            if (i < chapter_idx_) before += cnt;
+            total_pages += cnt;
+        }
+        total_pages_read = std::min(before + cur_pg_1, total_pages);
+    } else {
+        total_pages = cur_ch_pages;
+        total_pages_read = cur_pg_1;
+    }
+}
+
+std::string App::reader_status_bar_text() const {
+    if (!doc_) return "";
+    std::string chapter_name;
+    if (doc_->is_fixed_layout()) {
+        chapter_name = doc_->metadata().title;
+    } else if (chapter_idx_ < doc_->chapter_count()) {
+        chapter_name = doc_->chapter(chapter_idx_).title;
+        if (chapter_name.empty()) {
+            chapter_name = "Chapter " + std::to_string(chapter_idx_ + 1);
+        }
+    }
+    if (chapter_name.empty()) chapter_name = doc_->metadata().title;
+
+    int batt = std::clamp(power_wifi_.battery_percent(), 0, 100);
+    std::size_t left = 0, read = 0, total = 0;
+    compute_page_progress(left, read, total);
+
+    std::ostringstream oss;
+    oss << chapter_name << " - " << batt << "%, "
+        << left << " / " << read << " / " << total;
+    return oss.str();
+}
+
 void App::set_font_size(float pt) {
     float clamped = std::clamp(pt, 8.0f, 36.0f);
     if (std::abs(layout_cfg_.font_size_pt - clamped) < 0.01f) return;
     layout_cfg_.font_size_pt = clamped;
     repaginate_current_chapter();
+    rebuild_chapter_page_counts();
     page_idx_ = std::min(page_idx_, chapter_page_count() > 0 ? chapter_page_count() - 1 : 0);
     save_current_book_state();
     show_toast("Font " + std::to_string(static_cast<int>(clamped)) + "pt");
@@ -382,10 +538,27 @@ void App::set_font_size(float pt) {
 
 void App::set_font_family(render::FontFamily fam) {
     layout_cfg_.body_font = fam;
+    layout_cfg_.font_name = render::FontManager::family_name(fam);
     repaginate_current_chapter();
+    rebuild_chapter_page_counts();
     page_idx_ = std::min(page_idx_, chapter_page_count() > 0 ? chapter_page_count() - 1 : 0);
     save_current_book_state();
+    db_.set_setting("default_font_name", layout_cfg_.font_name);
     show_toast(std::string("Font: ") + render::FontManager::family_name(fam));
+}
+
+void App::set_font_name(const std::string& name) {
+    if (name.empty() || !fonts_.has_family(name)) return;
+    layout_cfg_.font_name = name;
+    if (name == "Serif") layout_cfg_.body_font = render::FontFamily::Serif;
+    else if (name == "Sans") layout_cfg_.body_font = render::FontFamily::Sans;
+    else if (name == "Mono") layout_cfg_.body_font = render::FontFamily::Mono;
+    repaginate_current_chapter();
+    rebuild_chapter_page_counts();
+    page_idx_ = std::min(page_idx_, chapter_page_count() > 0 ? chapter_page_count() - 1 : 0);
+    save_current_book_state();
+    db_.set_setting("default_font_name", name);
+    show_toast("Font: " + name);
 }
 
 void App::next_page() {
@@ -422,6 +595,11 @@ void App::toggle_dark_mode() {
 void App::toggle_touch_lock() {
     gestures_.set_touch_locked(!gestures_.touch_locked());
     show_toast(gestures_.touch_locked() ? "Touch Locked" : "Touch Unlocked");
+}
+
+void App::toggle_status_bar() {
+    status_bar_visible_ = !status_bar_visible_;
+    db_.set_setting("reader_status_bar", status_bar_visible_ ? "1" : "0");
 }
 
 void App::toggle_frontlight() {
@@ -486,12 +664,35 @@ void App::set_orientation_lock(hal::OrientationLock lock) {
     else show_toast("Orientation Unlocked");
 }
 
-void App::set_screen_rotation(int deg, bool auto_rot) {
-    auto_rotation_ = auto_rot;
+void App::apply_rotation(int deg) {
     int r = ((deg % 360) + 360) % 360;
     screen_rotation_ = (r == 90 || r == 180 || r == 270) ? r : 0;
     display_.set_rotation(screen_rotation_);
     input_.set_rotation(screen_rotation_);
+
+    gestures_.config().width = display_.width();
+    gestures_.config().height = display_.height();
+
+    bool viewport_changed = (layout_cfg_.viewport_w != display_.width() ||
+                             layout_cfg_.viewport_h != display_.height());
+    layout_cfg_.viewport_w = display_.width();
+    layout_cfg_.viewport_h = display_.height();
+
+    if (viewport_changed) {
+        page_cache_.clear();
+        if (doc_) {
+            repaginate_current_chapter();
+            rebuild_chapter_page_counts();
+            page_idx_ = std::min(page_idx_,
+                                 chapter_page_count() > 0 ? chapter_page_count() - 1 : 0);
+        }
+    }
+    last_rendered_view_ = AppView::Usbms;  // force FullCleanup on next render
+}
+
+void App::set_screen_rotation(int deg, bool auto_rot) {
+    auto_rotation_ = auto_rot;
+    apply_rotation(deg);
     save_settings();
     if (auto_rot) show_toast("Rotation: Auto");
     else show_toast("Rotation: " + std::to_string(screen_rotation_) + " deg");
@@ -658,6 +859,12 @@ void App::handle_event(const hal::InputEvent& ev) {
         case hal::UiActionType::ToggleTouchLock:
             toggle_touch_lock();
             render();
+            return;
+        case hal::UiActionType::ToggleStatusBar:
+            if (view_ == AppView::Reader) {
+                toggle_status_bar();
+                render();
+            }
             return;
         case hal::UiActionType::ToggleFrontlight:
             toggle_frontlight();
@@ -836,7 +1043,8 @@ void App::render_page_into_buffer(std::size_t ch_idx, std::size_t pg_idx,
     }
     if (ch_idx != chapter_idx_ || pg_idx >= chapter_layout_.pages.size()) return;
     paginator_->render_page(chapter_layout_.pages[pg_idx], c, fonts_, layout_cfg_,
-                            doc_->metadata().title, pg_idx, chapter_layout_.pages.size());
+                            doc_->metadata().title, pg_idx, chapter_layout_.pages.size(),
+                            0x00FFFFFFu, 0x00141414u, 0x00666666u, false);
 }
 
 void App::prerender_neighbors() {
@@ -880,6 +1088,115 @@ void App::draw_toast(render::Canvas& canvas) {
                      fonts_, render::FontFamily::Sans, render::FontStyle::Regular, px, 0x00FFFFFFu);
 }
 
+void App::draw_reader_status_bar(render::Canvas& canvas) {
+    if (!status_bar_visible_ || !doc_) return;
+
+    const int w = display_.width();
+    const int h = display_.height();
+    const int bar_h = std::max(44, std::min(72, layout_cfg_.margin_bottom - 20));
+    const int bar_y = h - bar_h;
+    const uint32_t bg = 0x00FFFFFFu;
+    const uint32_t fg = 0x00222222u;
+    const uint32_t border = 0x00AAAAAAu;
+
+    canvas.fill_rect({0, bar_y, w, bar_h}, bg);
+    canvas.draw_hline(0, bar_y, w, border, 1);
+
+    std::string chapter_name;
+    if (doc_->is_fixed_layout()) {
+        chapter_name = doc_->metadata().title;
+    } else if (chapter_idx_ < doc_->chapter_count()) {
+        chapter_name = doc_->chapter(chapter_idx_).title;
+        if (chapter_name.empty()) {
+            chapter_name = "Chapter " + std::to_string(chapter_idx_ + 1);
+        }
+    }
+    if (chapter_name.empty()) chapter_name = doc_->metadata().title;
+
+    int batt = std::clamp(power_wifi_.battery_percent(), 0, 100);
+    bool charging = power_wifi_.is_charging();
+    std::size_t left = 0, read = 0, total = 0;
+    compute_page_progress(left, read, total);
+
+    const int font_px = std::max(16, render::FontManager::pt_to_px(7.0f, layout_cfg_.dpi));
+    const std::string sep_batt = " - " + std::to_string(batt) + "%";
+    const std::string suffix_pages =
+        ", " + std::to_string(left) + " / " + std::to_string(read) + " / " + std::to_string(total);
+
+    const int icon_body_w = std::max(26, font_px + 8);
+    const int icon_body_h = std::max(14, (font_px * 68) / 100);
+    const int icon_nub_w = std::max(3, icon_body_w / 10);
+    const int icon_gap = 6;
+    const int icon_total_w = icon_gap + icon_body_w + icon_nub_w;
+
+    const float max_line_w = static_cast<float>(std::max(120, w - 2 * layout_cfg_.margin_x));
+    const float fixed_w =
+        fonts_.measure_text(sep_batt, render::FontFamily::Sans, render::FontStyle::Regular, font_px) +
+        static_cast<float>(icon_total_w) +
+        fonts_.measure_text(suffix_pages, render::FontFamily::Sans, render::FontStyle::Regular, font_px);
+    const float max_chapter_w = std::max(40.0f, max_line_w - fixed_w);
+
+    std::string shown_chapter = chapter_name;
+    if (fonts_.measure_text(shown_chapter, render::FontFamily::Sans, render::FontStyle::Regular,
+                            font_px) > max_chapter_w) {
+        const std::string ell = "...";
+        while (!shown_chapter.empty()) {
+            while (!shown_chapter.empty() &&
+                   (static_cast<unsigned char>(shown_chapter.back()) & 0xC0u) == 0x80u) {
+                shown_chapter.pop_back();
+            }
+            if (!shown_chapter.empty()) shown_chapter.pop_back();
+            std::string cand = shown_chapter + ell;
+            if (fonts_.measure_text(cand, render::FontFamily::Sans, render::FontStyle::Regular,
+                                    font_px) <= max_chapter_w) {
+                shown_chapter = std::move(cand);
+                break;
+            }
+        }
+        if (shown_chapter.empty()) shown_chapter = ell;
+    }
+
+    const float total_draw_w =
+        fonts_.measure_text(shown_chapter, render::FontFamily::Sans, render::FontStyle::Regular, font_px) +
+        fixed_w;
+    float cx = std::max(static_cast<float>(layout_cfg_.margin_x),
+                        (static_cast<float>(w) - total_draw_w) * 0.5f);
+    const auto fm = fonts_.metrics(render::FontFamily::Sans, render::FontStyle::Regular, font_px);
+    const float baseline_y =
+        static_cast<float>(bar_y) + (static_cast<float>(bar_h) + fm.ascender * 0.72f) * 0.5f;
+
+    cx += canvas.draw_text(cx, baseline_y, shown_chapter + sep_batt, fonts_,
+                           render::FontFamily::Sans, render::FontStyle::Regular, font_px, fg);
+
+    // Inline crisp vector battery icon
+    const int bx = static_cast<int>(cx) + icon_gap;
+    const int by = bar_y + (bar_h - icon_body_h) / 2;
+    canvas.draw_rect({bx, by, icon_body_w, icon_body_h}, fg, 2);
+    const int nub_h = std::max(6, icon_body_h / 2);
+    canvas.fill_rect({bx + icon_body_w, by + (icon_body_h - nub_h) / 2, icon_nub_w, nub_h}, fg);
+    const int inner_pad = 3;
+    const int max_fill_w = std::max(0, icon_body_w - inner_pad * 2);
+    const int fill_w = (max_fill_w * batt + 50) / 100;
+    if (fill_w > 0) {
+        uint32_t fill_col = charging ? 0x001D6F42u : (batt <= 15 ? 0x00B91C1Cu : fg);
+        canvas.fill_rect({bx + inner_pad, by + inner_pad, fill_w,
+                          std::max(1, icon_body_h - inner_pad * 2)},
+                         fill_col);
+    }
+    if (charging) {
+        // Small lightning bolt diagonal accent inside icon when charging
+        int mid_x = bx + icon_body_w / 2;
+        int mid_y = by + icon_body_h / 2;
+        canvas.draw_line(mid_x + 2, by + 2, mid_x - 3, mid_y, bg, 2);
+        canvas.draw_line(mid_x - 3, mid_y, mid_x + 2, mid_y, bg, 2);
+        canvas.draw_line(mid_x + 2, mid_y, mid_x - 2, by + icon_body_h - 3, bg, 2);
+    }
+
+    cx = static_cast<float>(bx + icon_body_w + icon_nub_w);
+    canvas.draw_text(cx, baseline_y, suffix_pages, fonts_,
+                     render::FontFamily::Sans, render::FontStyle::Regular, font_px, fg);
+}
+
 void App::render_reader(bool flush_display) {
     const std::string lhash = layout_cfg_.hash_string();
     layout::PageRenderCache::Key key{chapter_idx_, page_idx_, lhash};
@@ -899,6 +1216,7 @@ void App::render_reader(bool flush_display) {
     if (!flush_display) return;
 
     render::Canvas c(fb, display_.width(), display_.height());
+    draw_reader_status_bar(c);
     draw_toast(c);
     hal::RefreshMode mode = (last_rendered_view_ != AppView::Reader)
                                 ? hal::RefreshMode::FullCleanup

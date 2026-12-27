@@ -46,6 +46,8 @@ public:
     RefreshStats refresh_stats() const override { return stats_; }
 
 private:
+    void map_logical_to_physical(int lx, int ly, int& px, int& py) const;
+    Rect logical_rect_to_physical(const Rect& r) const;
     void blit_region_to_fb(const Rect& r);
     void send_epd_update(const Rect& r, RefreshMode mode);
 
@@ -58,6 +60,8 @@ private:
     uint32_t yoffset_ = 0;
     bool is_hwtcon_ = false;
     bool ioctl_error_logged_ = false;
+    int phys_width_ = kKoboLibraColourWidth;
+    int phys_height_ = kKoboLibraColourHeight;
     int width_ = kKoboLibraColourWidth;
     int height_ = kKoboLibraColourHeight;
     int dpi_ = kKoboLibraColourDpi;

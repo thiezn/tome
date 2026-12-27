@@ -168,30 +168,7 @@ void KoboInput::transform_touch(int raw_x, int raw_y, const InputDevice& dev,
 }
 
 KeyCode KoboInput::map_physical_key(uint16_t code) const {
-    switch (code) {
-        case KEY_F24: /* 194: Kobo Libra Colour bottom button (RPgFwd / Next) */
-        case KEY_PAGEDOWN:
-        case KEY_RIGHT:
-            return KeyCode::PageNext;
-        case KEY_F23: /* 193: Kobo Libra Colour top button (RPgBack / Prev) */
-        case KEY_PAGEUP:
-        case KEY_LEFT:
-            return KeyCode::PagePrev;
-        case KEY_POWER:
-            return KeyCode::Power;
-        case KEY_HOME:
-            return KeyCode::Home;
-        case KEY_BACK:
-            return KeyCode::Back;
-        case KEY_MENU:
-            return KeyCode::Menu;
-        case KEY_VOLUMEUP:
-            return KeyCode::VolumeUp;
-        case KEY_VOLUMEDOWN:
-            return KeyCode::VolumeDown;
-        default:
-            return KeyCode::Unknown;
-    }
+    return map_kobo_physical_key(code, rotation_);
 }
 
 bool KoboInput::poll_event(InputEvent& out, int timeout_ms) {

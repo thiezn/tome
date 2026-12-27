@@ -48,7 +48,7 @@ uint32_t read_u32(const uint8_t* p) {
 std::string LayoutConfig::hash_string() const {
     std::ostringstream oss;
     oss << viewport_w << 'x' << viewport_h << ':' << margin_x << ':' << margin_top << ':'
-        << margin_bottom << ':' << static_cast<int>(body_font) << ':'
+        << margin_bottom << ':' << static_cast<int>(body_font) << ':' << font_name << ':'
         << std::lround(font_size_pt * 10.0f) << ':' << dpi << ':'
         << std::lround(line_height * 100.0f) << ':'
         << std::lround(para_spacing_em * 100.0f) << ':'
@@ -128,7 +128,7 @@ std::vector<RenderedLine> Paginator::layout_code_block(const doc::Block& blk,
                 rl.is_code_bg = true;
                 rl.block_left_x = left_x;
                 rl.block_right_x = left_x + max_width;
-                rl.spans.push_back({std::move(chunk), render::FontFamily::Mono,
+                rl.spans.push_back({std::move(chunk), render::FontFamily::Mono, "",
                                     render::FontStyle::Regular, code_px, left_x + 12.0f, w, false});
                 lines.push_back(std::move(rl));
                 offset += len;
@@ -149,36 +149,39 @@ std::vector<RenderedLine> Paginator::layout_paragraph_knuth_plass(const doc::Blo
                                                                   bool justify) const {
     std::vector<LayoutItem> items;
     const float space_w = std::max(
-        4.0f, fonts_.measure_text(" ", cfg.body_font, render::FontStyle::Regular, base_px));
+        4.0f, fonts_.measure_text(" ", cfg.body_font, render::FontStyle::Regular, base_px,
+                                  cfg.font_name));
     const float hyphen_w = std::max(
-        4.0f, fonts_.measure_text("-", cfg.body_font, render::FontStyle::Regular, base_px));
+        4.0f, fonts_.measure_text("-", cfg.body_font, render::FontStyle::Regular, base_px,
+                                  cfg.font_name));
 
-    auto push_word = [&](const std::string& word, render::FontFamily fam, render::FontStyle st,
-                         int px) {
+    auto push_word = [&](const std::string& word, render::FontFamily fam,
+                         const std::string& fam_name, render::FontStyle st, int px) {
         if (word.empty()) return;
         bool do_hyph = cfg.hyphenate && fam != render::FontFamily::Mono;
         std::vector<std::size_t> brks = do_hyph ? hyphenator_.break_points(word) : std::vector<std::size_t>{};
         if (brks.empty()) {
-            float w = fonts_.measure_text(word, fam, st, px);
-            items.push_back({word, fam, st, px, w, false, false, 0.0f, false});
+            float w = fonts_.measure_text(word, fam, st, px, fam_name);
+            items.push_back({word, fam, fam_name, st, px, w, false, false, 0.0f, false});
             return;
         }
         std::size_t prev = 0;
         for (std::size_t b : brks) {
             std::string seg = word.substr(prev, b - prev);
-            float w = fonts_.measure_text(seg, fam, st, px);
-            items.push_back({std::move(seg), fam, st, px, w, false, false, 0.0f, false});
+            float w = fonts_.measure_text(seg, fam, st, px, fam_name);
+            items.push_back({std::move(seg), fam, fam_name, st, px, w, false, false, 0.0f, false});
             // Optional hyphenation penalty node.
-            items.push_back({"-", fam, st, px, hyphen_w, false, true, 50.0f, true});
+            items.push_back({"-", fam, fam_name, st, px, hyphen_w, false, true, 50.0f, true});
             prev = b;
         }
         std::string tail = word.substr(prev);
-        float w = fonts_.measure_text(tail, fam, st, px);
-        items.push_back({std::move(tail), fam, st, px, w, false, false, 0.0f, false});
+        float w = fonts_.measure_text(tail, fam, st, px, fam_name);
+        items.push_back({std::move(tail), fam, fam_name, st, px, w, false, false, 0.0f, false});
     };
 
     for (const auto& sp : blk.spans) {
         render::FontFamily fam = family_from_inline(sp.style, cfg.body_font);
+        std::string fam_name = sp.style.mono ? std::string{} : cfg.font_name;
         render::FontStyle st = style_from_inline(sp.style);
         int px = sp.style.mono ? std::max(10, static_cast<int>(base_px * 0.88f)) : base_px;
 
@@ -186,21 +189,21 @@ std::vector<RenderedLine> Paginator::layout_paragraph_knuth_plass(const doc::Blo
         for (char c : sp.text) {
             if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
                 if (!word.empty()) {
-                    push_word(word, fam, st, px);
+                    push_word(word, fam, fam_name, st, px);
                     word.clear();
                 }
                 if (items.empty() || !items.back().is_space) {
                     float sw = (fam == render::FontFamily::Mono)
-                                   ? fonts_.measure_text(" ", fam, st, px)
+                                   ? fonts_.measure_text(" ", fam, st, px, fam_name)
                                    : space_w;
-                    items.push_back({" ", fam, st, px, sw, true, false, 0.0f, false});
+                    items.push_back({" ", fam, fam_name, st, px, sw, true, false, 0.0f, false});
                 }
             } else {
                 word.push_back(c);
             }
         }
         if (!word.empty()) {
-            push_word(word, fam, st, px);
+            push_word(word, fam, fam_name, st, px);
         }
     }
 
@@ -349,7 +352,8 @@ std::vector<RenderedLine> Paginator::layout_paragraph_knuth_plass(const doc::Blo
             }
             if (!rl.spans.empty()) {
                 auto& prev = rl.spans.back();
-                if (prev.family == it.family && prev.style == it.style &&
+                if (prev.family == it.family && prev.family_name == it.family_name &&
+                    prev.style == it.style &&
                     prev.size_px == it.size_px &&
                     std::fabs((prev.x + prev.width) - cx) < 0.01f) {
                     prev.text += it.text;
@@ -358,12 +362,14 @@ std::vector<RenderedLine> Paginator::layout_paragraph_knuth_plass(const doc::Blo
                     continue;
                 }
             }
-            rl.spans.push_back({it.text, it.family, it.style, it.size_px, cx, it.width, false});
+            rl.spans.push_back({it.text, it.family, it.family_name, it.style, it.size_px, cx,
+                                it.width, false});
             cx += it.width;
         }
         if (ends_hyph) {
-            rl.spans.push_back({"-", items[end_idx].family, items[end_idx].style,
-                                items[end_idx].size_px, cx, items[end_idx].width, true});
+            rl.spans.push_back({"-", items[end_idx].family, items[end_idx].family_name,
+                                items[end_idx].style, items[end_idx].size_px, cx,
+                                items[end_idx].width, true});
         }
         result.push_back(std::move(rl));
     }
@@ -487,7 +493,8 @@ void Paginator::render_page(const PageLayout& page, render::Canvas& canvas,
                             render::FontManager& fonts, const LayoutConfig& cfg,
                             const std::string& header_title,
                             std::size_t page_idx, std::size_t total_pages,
-                            uint32_t bg_color, uint32_t fg_color, uint32_t muted_color) {
+                            uint32_t bg_color, uint32_t fg_color, uint32_t muted_color,
+                            bool draw_footer) {
     canvas.fill(bg_color);
 
     const uint32_t code_bg = (bg_color > 0x00808080u) ? 0x00EFEFEFu : 0x00242424u;
@@ -516,7 +523,7 @@ void Paginator::render_page(const PageLayout& page, render::Canvas& canvas,
         }
         for (const auto& sp : line.spans) {
             canvas.draw_text(sp.x, line.baseline_y, sp.text, fonts, sp.family, sp.style,
-                             sp.size_px, fg_color);
+                             sp.size_px, fg_color, sp.family_name);
         }
     }
 
@@ -529,7 +536,7 @@ void Paginator::render_page(const PageLayout& page, render::Canvas& canvas,
                          hud_px, muted_color);
     }
 
-    if (total_pages > 0) {
+    if (draw_footer && total_pages > 0) {
         std::string footer = std::to_string(page_idx + 1) + " / " + std::to_string(total_pages);
         float fw = fonts.measure_text(footer, render::FontFamily::Sans,
                                       render::FontStyle::Regular, hud_px);

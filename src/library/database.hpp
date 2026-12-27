@@ -29,6 +29,7 @@ struct ReadingState {
     std::size_t chapter_idx = 0;
     std::size_t page_idx = 0;
     int font_family = 0;  // 0=Serif, 1=Sans, 2=Mono
+    std::string font_name;  // Custom font family name (e.g. "KF Libron")
     float font_size_pt = 12.0f;
     float line_height = 1.42f;
     int margin_x = 80;

@@ -31,12 +31,14 @@ public:
     float draw_shaped_run(float x, float baseline_y, const ShapedRun& run, FontManager& fonts,
                           uint32_t fg_color);
     float draw_text(float x, float baseline_y, const std::string& utf8, FontManager& fonts,
-                    FontFamily family, FontStyle style, int size_px, uint32_t fg_color);
+                    FontFamily family, FontStyle style, int size_px, uint32_t fg_color,
+                    const std::string& custom_family = "");
     void draw_text_centered(const hal::Rect& box, const std::string& utf8, FontManager& fonts,
-                            FontFamily family, FontStyle style, int size_px, uint32_t fg_color);
+                            FontFamily family, FontStyle style, int size_px, uint32_t fg_color,
+                            const std::string& custom_family = "");
     void draw_text_elided(float x, float baseline_y, float max_w, const std::string& utf8,
                           FontManager& fonts, FontFamily family, FontStyle style, int size_px,
-                          uint32_t fg_color);
+                          uint32_t fg_color, const std::string& custom_family = "");
 
     void blit_rgba(const hal::Rect& dst, const uint8_t* rgba_src, int src_w, int src_h);
 

@@ -34,6 +34,7 @@ enum class AppView {
 struct AppConfig {
     std::string library_dir = ".";
     std::string data_dir = "./tome_data";
+    std::string fonts_dir;
     std::string initial_book;
     int full_refresh_interval = 8;
     int wifi_idle_timeout_sec = 60;
@@ -65,6 +66,8 @@ public:
     std::size_t chapter_page_count() const;
     bool is_touch_locked() const { return gestures_.touch_locked(); }
     bool is_sleeping() const { return sleeping_; }
+    bool is_status_bar_visible() const { return status_bar_visible_; }
+    std::string reader_status_bar_text() const;
     const std::string& current_category() const { return current_category_; }
     const std::vector<library::CategorySummary>& categories() const { return categories_; }
     const layout::LayoutConfig& layout_config() const { return layout_cfg_; }
@@ -74,16 +77,19 @@ public:
     bool auto_rotation() const { return auto_rotation_; }
 
     hal::GestureRecognizer& gestures() { return gestures_; }
+    render::FontManager& fonts() { return fonts_; }
     library::Database& database() { return db_; }
     SettingsView& settings_view() { return *settings_view_; }
     hal::SshServiceHAL& ssh_service() { return *ssh_service_; }
 
     void set_font_size(float pt);
     void set_font_family(render::FontFamily fam);
+    void set_font_name(const std::string& name);
     void next_page();
     void prev_page();
     void toggle_dark_mode();
     void toggle_touch_lock();
+    void toggle_status_bar();
     void toggle_frontlight();
     void toggle_bookmark();
     void open_toc();
@@ -104,8 +110,14 @@ private:
     void save_current_book_state();
     void refresh_library_lists();
     void repaginate_current_chapter();
+    void rebuild_chapter_page_counts();
+    void compute_page_progress(std::size_t& pages_till_next_chapter,
+                               std::size_t& total_pages_read,
+                               std::size_t& total_pages) const;
+    void apply_rotation(int deg);
     void render_sleep_screen(const std::string& headline, const std::string& subtitle);
     void render_reader(bool flush_display = true);
+    void draw_reader_status_bar(render::Canvas& canvas);
     void render_library();
     void render_settings();
     void render_opds();
@@ -151,6 +163,8 @@ private:
     std::size_t page_idx_ = 0;
     layout::LayoutConfig layout_cfg_{};
     layout::ChapterLayout chapter_layout_{};
+    std::vector<std::size_t> chapter_page_counts_;
+    bool status_bar_visible_ = true;
 
     hal::OrientationLock orientation_lock_ = hal::OrientationLock::Unlocked;
     int screen_rotation_ = 0;

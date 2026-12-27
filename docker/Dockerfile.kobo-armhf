@@ -28,6 +28,7 @@ RUN dpkg --add-architecture armhf && \
       libsqlite3-dev:armhf \
       zlib1g-dev:armhf \
       libmupdf-dev:armhf \
+      libmujs-dev:armhf \
       libjbig2dec0-dev:armhf \
       libopenjp2-7-dev:armhf \
       libjpeg-dev:armhf \
@@ -46,13 +47,11 @@ export CCACHE_DIR=/src/.ccache-arm
 export CCACHE_MAXSIZE=1G
 mkdir -p "${CCACHE_DIR}" /src/build-arm
 
-if [ ! -f /src/build-arm/build.ninja ]; then
-    cmake -B /src/build-arm -G Ninja \
-        -DCMAKE_TOOLCHAIN_FILE=/src/cmake/kobo-armhf.cmake \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-        -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-fi
+cmake -B /src/build-arm -G Ninja \
+    -DCMAKE_TOOLCHAIN_FILE=/src/cmake/kobo-armhf.cmake \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+    -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
 cmake --build /src/build-arm -j"$(nproc)"
 

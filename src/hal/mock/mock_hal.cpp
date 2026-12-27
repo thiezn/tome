@@ -6,11 +6,26 @@
 namespace tome::hal::mock {
 
 MockDisplay::MockDisplay(int w, int h, int dpi)
-    : width_(w),
+    : phys_width_(w),
+      phys_height_(h),
+      width_(w),
       height_(h),
       dpi_(dpi),
       buffer_(static_cast<std::size_t>(w) * h, 0x00FFFFFFu),
       presented_(static_cast<std::size_t>(w) * h, 0x00FFFFFFu) {}
+
+void MockDisplay::set_rotation(int degrees) {
+    int r = ((degrees % 360) + 360) % 360;
+    rotation_ = (r == 90 || r == 180 || r == 270) ? r : 0;
+    int new_w = (rotation_ == 90 || rotation_ == 270) ? phys_height_ : phys_width_;
+    int new_h = (rotation_ == 90 || rotation_ == 270) ? phys_width_ : phys_height_;
+    if (new_w != width_ || new_h != height_) {
+        width_ = new_w;
+        height_ = new_h;
+        buffer_.assign(static_cast<std::size_t>(width_) * height_, 0x00FFFFFFu);
+        presented_.assign(static_cast<std::size_t>(width_) * height_, 0x00FFFFFFu);
+    }
+}
 
 void MockDisplay::set_dark_mode(bool enabled) {
     if (dark_mode_ == enabled) return;

@@ -247,7 +247,8 @@ float Canvas::draw_shaped_run(float x, float baseline_y, const ShapedRun& run, F
                               uint32_t fg_color) {
     float cx = x;
     for (const auto& g : run.glyphs) {
-        const GlyphBitmap* bmp = fonts.get_glyph(run.family, run.style, run.size_px, g.glyph_id);
+        const GlyphBitmap* bmp =
+            fonts.get_glyph(run.family, run.style, run.size_px, g.glyph_id, run.family_name);
         if (bmp) {
             blit_glyph(static_cast<int>(std::lround(cx + g.x_offset)),
                        static_cast<int>(std::lround(baseline_y - g.y_offset)), *bmp, fg_color);
@@ -258,28 +259,30 @@ float Canvas::draw_shaped_run(float x, float baseline_y, const ShapedRun& run, F
 }
 
 float Canvas::draw_text(float x, float baseline_y, const std::string& utf8, FontManager& fonts,
-                        FontFamily family, FontStyle style, int size_px, uint32_t fg_color) {
-    ShapedRun run = fonts.shape_run(utf8, family, style, size_px);
+                        FontFamily family, FontStyle style, int size_px, uint32_t fg_color,
+                        const std::string& custom_family) {
+    ShapedRun run = fonts.shape_run(utf8, family, style, size_px, custom_family);
     return draw_shaped_run(x, baseline_y, run, fonts, fg_color);
 }
 
 void Canvas::draw_text_centered(const hal::Rect& box, const std::string& utf8, FontManager& fonts,
-                                FontFamily family, FontStyle style, int size_px, uint32_t fg_color) {
-    float tw = fonts.measure_text(utf8, family, style, size_px);
-    FontMetrics fm = fonts.metrics(family, style, size_px);
+                                FontFamily family, FontStyle style, int size_px, uint32_t fg_color,
+                                const std::string& custom_family) {
+    float tw = fonts.measure_text(utf8, family, style, size_px, custom_family);
+    FontMetrics fm = fonts.metrics(family, style, size_px, custom_family);
     float tx = static_cast<float>(box.x) + (static_cast<float>(box.w) - tw) * 0.5f;
     // Approximate cap-height vertical centering using ascender * 0.72
     float cap_h = fm.ascender * 0.72f;
     float ty = static_cast<float>(box.y) + (static_cast<float>(box.h) + cap_h) * 0.5f;
-    draw_text(tx, ty, utf8, fonts, family, style, size_px, fg_color);
+    draw_text(tx, ty, utf8, fonts, family, style, size_px, fg_color, custom_family);
 }
 
 void Canvas::draw_text_elided(float x, float baseline_y, float max_w, const std::string& utf8,
                               FontManager& fonts, FontFamily family, FontStyle style, int size_px,
-                              uint32_t fg_color) {
+                              uint32_t fg_color, const std::string& custom_family) {
     if (max_w <= 0.0f || utf8.empty()) return;
-    if (fonts.measure_text(utf8, family, style, size_px) <= max_w) {
-        draw_text(x, baseline_y, utf8, fonts, family, style, size_px, fg_color);
+    if (fonts.measure_text(utf8, family, style, size_px, custom_family) <= max_w) {
+        draw_text(x, baseline_y, utf8, fonts, family, style, size_px, fg_color, custom_family);
         return;
     }
     const std::string ell = "...";
@@ -292,12 +295,13 @@ void Canvas::draw_text_elided(float x, float baseline_y, float max_w, const std:
         }
         if (!truncated.empty()) truncated.pop_back();
         std::string candidate = truncated + ell;
-        if (fonts.measure_text(candidate, family, style, size_px) <= max_w) {
-            draw_text(x, baseline_y, candidate, fonts, family, style, size_px, fg_color);
+        if (fonts.measure_text(candidate, family, style, size_px, custom_family) <= max_w) {
+            draw_text(x, baseline_y, candidate, fonts, family, style, size_px, fg_color,
+                      custom_family);
             return;
         }
     }
-    draw_text(x, baseline_y, ell, fonts, family, style, size_px, fg_color);
+    draw_text(x, baseline_y, ell, fonts, family, style, size_px, fg_color, custom_family);
 }
 
 void Canvas::blit_rgba(const hal::Rect& dst, const uint8_t* rgba_src, int src_w, int src_h) {

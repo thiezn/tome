@@ -29,11 +29,7 @@ public:
     void set_dark_mode(bool enabled) override;
 
     int rotation() const override { return rotation_; }
-    void set_rotation(int degrees) override {
-        int r = ((degrees % 360) + 360) % 360;
-        if (r == 90 || r == 180 || r == 270) rotation_ = r;
-        else rotation_ = 0;
-    }
+    void set_rotation(int degrees) override;
 
     int full_refresh_interval() const override { return full_refresh_interval_; }
     void set_full_refresh_interval(int turns) override {
@@ -51,6 +47,8 @@ public:
     bool save_pgm(const std::string& path) const;
 
 protected:
+    int phys_width_;
+    int phys_height_;
     int width_;
     int height_;
     int dpi_;

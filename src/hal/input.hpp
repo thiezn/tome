@@ -93,4 +93,40 @@ inline void transform_kobo_monza_touch(int raw_x, int raw_y,
     }
 }
 
+// Shared physical button mapping for Kobo Libra Colour across screen rotations.
+// Linux keycodes: KEY_F23=193 (top button), KEY_F24=194 (bottom button),
+// KEY_PAGEUP=104, KEY_PAGEDOWN=109, KEY_LEFT=105, KEY_RIGHT=106,
+// KEY_HOME=102, KEY_POWER=116, KEY_MENU=139, KEY_BACK=158,
+// KEY_VOLUMEUP=115, KEY_VOLUMEDOWN=114.
+inline KeyCode map_kobo_physical_key(uint16_t code, int rotation) {
+    int r = ((rotation % 360) + 360) % 360;
+    bool swap_page_buttons = (r == 90 || r == 180);
+    switch (code) {
+        case 194:  // KEY_F24: Kobo Libra Colour bottom button (RPgFwd / Next at 0/270)
+            return swap_page_buttons ? KeyCode::PagePrev : KeyCode::PageNext;
+        case 193:  // KEY_F23: Kobo Libra Colour top button (RPgBack / Prev at 0/270)
+            return swap_page_buttons ? KeyCode::PageNext : KeyCode::PagePrev;
+        case 109:  // KEY_PAGEDOWN
+        case 106:  // KEY_RIGHT
+            return KeyCode::PageNext;
+        case 104:  // KEY_PAGEUP
+        case 105:  // KEY_LEFT
+            return KeyCode::PagePrev;
+        case 116:  // KEY_POWER
+            return KeyCode::Power;
+        case 102:  // KEY_HOME
+            return KeyCode::Home;
+        case 158:  // KEY_BACK
+            return KeyCode::Back;
+        case 139:  // KEY_MENU
+            return KeyCode::Menu;
+        case 115:  // KEY_VOLUMEUP
+            return KeyCode::VolumeUp;
+        case 114:  // KEY_VOLUMEDOWN
+            return KeyCode::VolumeDown;
+        default:
+            return KeyCode::Unknown;
+    }
+}
+
 }  // namespace tome::hal

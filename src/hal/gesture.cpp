@@ -254,6 +254,13 @@ UiAction GestureRecognizer::process(const InputEvent& ev) {
                 return out;
             }
 
+            // Bottom 12% activation zone (excluding corner hotspots handled above)
+            // toggles the compact reader status bar on/off.
+            if (ev.y >= (cfg_.height * 88) / 100) {
+                out.type = UiActionType::ToggleStatusBar;
+                return out;
+            }
+
             // Standard tap zones: left 30% prev, center 40% menu, right 30% next.
             const int left_edge = (cfg_.width * 30) / 100;
             const int right_edge = (cfg_.width * 70) / 100;

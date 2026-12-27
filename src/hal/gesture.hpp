@@ -71,6 +71,7 @@ enum class UiActionType {
     ToggleWifi,
     BrightnessUp,
     BrightnessDown,
+    ToggleStatusBar,
     FullRefresh,
     ToggleStandby,
     PowerOff,

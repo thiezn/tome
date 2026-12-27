@@ -389,20 +389,36 @@ void SettingsView::render_display_tab(render::Canvas& c, const hal::Rect& body, 
                          "disp_warmth");
         y += ctrl_h + gap;
 
-        // Font Family selector
+        // Font Family selector (cycles all loaded custom + built-in fonts)
         render::FontFamily fam = cbs_.get_font_family ? cbs_.get_font_family()
                                                       : render::FontFamily::Serif;
+        std::vector<std::string> families = fonts_.available_families();
+        std::string cur_font = cbs_.get_font_name ? cbs_.get_font_name() : "";
+        if (cur_font.empty()) cur_font = render::FontManager::family_name(fam);
+        int cur_idx = 0;
+        for (std::size_t i = 0; i < families.size(); ++i) {
+            if (families[i] == cur_font) {
+                cur_idx = static_cast<int>(i);
+                break;
+            }
+        }
         c.draw_text(static_cast<float>(body.x + pad_x), static_cast<float>(y + label_px),
                     "Font Family", fonts_, render::FontFamily::Sans, render::FontStyle::Regular,
                     label_px, pal_.ink);
         y += label_px + scaled_px(scale, 14);
-        draw_segmented_control(
+        draw_stepper_value(
             c, fonts_, pal_, hits_, {body.x + pad_x, y, inner_w, ctrl_h},
-            {"Serif", "Sans", "Mono"}, static_cast<int>(fam), scaled_px(scale, 26),
-            [this](int idx) {
-                if (cbs_.on_set_font_family) {
-                    cbs_.on_set_font_family(static_cast<render::FontFamily>(idx));
-                }
+            cur_font, scaled_px(scale, 28),
+            [this, families, cur_idx]() {
+                if (families.empty()) return;
+                int next = (cur_idx - 1 + static_cast<int>(families.size())) %
+                           static_cast<int>(families.size());
+                if (cbs_.on_set_font_name) cbs_.on_set_font_name(families[static_cast<std::size_t>(next)]);
+            },
+            [this, families, cur_idx]() {
+                if (families.empty()) return;
+                int next = (cur_idx + 1) % static_cast<int>(families.size());
+                if (cbs_.on_set_font_name) cbs_.on_set_font_name(families[static_cast<std::size_t>(next)]);
             },
             "disp_font_fam");
         y += ctrl_h + gap;
@@ -430,8 +446,10 @@ void SettingsView::render_display_tab(render::Canvas& c, const hal::Rect& body, 
             c.draw_rect(prev_box, pal_.border, 2);
             int preview_px = std::clamp(render::FontManager::pt_to_px(pt, display_.dpi()),
                                         scaled_px(scale, 22), ph - scaled_px(scale, 24));
+            std::string preview_fam = fonts_.has_family(cur_font) ? cur_font : "";
             c.draw_text_centered(prev_box, "The quick brown fox jumps over the lazy dog.",
-                                 fonts_, fam, render::FontStyle::Regular, preview_px, pal_.ink);
+                                 fonts_, fam, render::FontStyle::Regular, preview_px, pal_.ink,
+                                 preview_fam);
         }
     } else {
         // Page 2: Screen Mode, Orientation Lock, Screen Rotation

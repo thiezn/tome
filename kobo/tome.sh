@@ -105,7 +105,8 @@ while true; do
 
     echo "Starting chroot /bin/tome ..."
     LD_LIBRARY_PATH="/lib:/usr/lib" chroot "${CHROOT_DIR}" \
-        /bin/tome --library-dir /mnt/onboard --data-dir /mnt/onboard/.adds/tome/data
+        /bin/tome --library-dir /mnt/onboard --data-dir /mnt/onboard/.adds/tome/data \
+        --fonts-dir /mnt/onboard/.adds/tome/fonts
     EXIT_CODE=$?
     echo "Tome exited with code ${EXIT_CODE}"
 

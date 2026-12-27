@@ -26,6 +26,7 @@ void print_usage(const char* argv0) {
     std::cout << "Usage: " << argv0 << " [options]\n"
               << "  --library-dir <path>      Books directory (default: .)\n"
               << "  --data-dir <path>         Database & cache directory (default: ./tome_data)\n"
+              << "  --fonts-dir <path>        Custom fonts directory (default: ./fonts if present)\n"
               << "  --open <file>             Open book immediately on startup\n"
               << "  --rotate <deg>            Touch rotation 0|90|180|270 (default: 0)\n"
               << "  --sim                     Run SDL2 desktop simulator\n"
@@ -326,6 +327,8 @@ int main(int argc, char** argv) {
             cfg.library_dir = argv[++i];
         } else if (arg == "--data-dir" && i + 1 < argc) {
             cfg.data_dir = argv[++i];
+        } else if (arg == "--fonts-dir" && i + 1 < argc) {
+            cfg.fonts_dir = argv[++i];
         } else if (arg == "--open" && i + 1 < argc) {
             cfg.initial_book = argv[++i];
         } else if (arg == "--rotate" && i + 1 < argc) {

@@ -124,6 +124,7 @@ bool Database::init_schema() {
             chapter_idx INTEGER NOT NULL DEFAULT 0,
             page_idx INTEGER NOT NULL DEFAULT 0,
             font_family INTEGER NOT NULL DEFAULT 0,
+            font_name TEXT NOT NULL DEFAULT '',
             font_size_pt REAL NOT NULL DEFAULT 12.0,
             line_height REAL NOT NULL DEFAULT 1.42,
             margin_x INTEGER NOT NULL DEFAULT 80,
@@ -174,8 +175,9 @@ bool Database::init_schema() {
         );
     )SQL";
     bool ok = exec(schema);
-    // Safe migration for existing databases created before folder categorization.
+    // Safe migrations for existing databases.
     exec("ALTER TABLE books ADD COLUMN category TEXT NOT NULL DEFAULT '';");
+    exec("ALTER TABLE reading_state ADD COLUMN font_name TEXT NOT NULL DEFAULT '';");
     return ok;
 }
 
@@ -394,13 +396,14 @@ bool Database::save_reading_state(const ReadingState& s) {
     auto* db = static_cast<sqlite3*>(db_);
     const char* sql = R"SQL(
         INSERT INTO reading_state(
-            book_id, chapter_idx, page_idx, font_family, font_size_pt,
+            book_id, chapter_idx, page_idx, font_family, font_name, font_size_pt,
             line_height, margin_x, justify, dark_mode, last_read_at
-        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(book_id) DO UPDATE SET
             chapter_idx=excluded.chapter_idx,
             page_idx=excluded.page_idx,
             font_family=excluded.font_family,
+            font_name=excluded.font_name,
             font_size_pt=excluded.font_size_pt,
             line_height=excluded.line_height,
             margin_x=excluded.margin_x,
@@ -416,12 +419,13 @@ bool Database::save_reading_state(const ReadingState& s) {
     sqlite3_bind_int64(st, 2, static_cast<int64_t>(s.chapter_idx));
     sqlite3_bind_int64(st, 3, static_cast<int64_t>(s.page_idx));
     sqlite3_bind_int(st, 4, s.font_family);
-    sqlite3_bind_double(st, 5, s.font_size_pt);
-    sqlite3_bind_double(st, 6, s.line_height);
-    sqlite3_bind_int(st, 7, s.margin_x);
-    sqlite3_bind_int(st, 8, s.justify ? 1 : 0);
-    sqlite3_bind_int(st, 9, s.dark_mode ? 1 : 0);
-    sqlite3_bind_int64(st, 10, ts);
+    sqlite3_bind_text(st, 5, s.font_name.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_double(st, 6, s.font_size_pt);
+    sqlite3_bind_double(st, 7, s.line_height);
+    sqlite3_bind_int(st, 8, s.margin_x);
+    sqlite3_bind_int(st, 9, s.justify ? 1 : 0);
+    sqlite3_bind_int(st, 10, s.dark_mode ? 1 : 0);
+    sqlite3_bind_int64(st, 11, ts);
 
     int rc = sqlite3_step(st);
     sqlite3_finalize(st);
@@ -432,7 +436,7 @@ bool Database::load_reading_state(int64_t book_id, ReadingState& out) const {
     if (!db_ || book_id <= 0) return false;
     auto* db = static_cast<sqlite3*>(db_);
     const char* sql =
-        "SELECT book_id, chapter_idx, page_idx, font_family, font_size_pt, "
+        "SELECT book_id, chapter_idx, page_idx, font_family, font_name, font_size_pt, "
         "line_height, margin_x, justify, dark_mode, last_read_at "
         "FROM reading_state WHERE book_id = ?;";
     sqlite3_stmt* st = nullptr;
@@ -445,12 +449,13 @@ bool Database::load_reading_state(int64_t book_id, ReadingState& out) const {
         out.chapter_idx = static_cast<std::size_t>(sqlite3_column_int64(st, 1));
         out.page_idx = static_cast<std::size_t>(sqlite3_column_int64(st, 2));
         out.font_family = sqlite3_column_int(st, 3);
-        out.font_size_pt = static_cast<float>(sqlite3_column_double(st, 4));
-        out.line_height = static_cast<float>(sqlite3_column_double(st, 5));
-        out.margin_x = sqlite3_column_int(st, 6);
-        out.justify = sqlite3_column_int(st, 7) != 0;
-        out.dark_mode = sqlite3_column_int(st, 8) != 0;
-        out.last_read_at = sqlite3_column_int64(st, 9);
+        out.font_name = col_text(st, 4);
+        out.font_size_pt = static_cast<float>(sqlite3_column_double(st, 5));
+        out.line_height = static_cast<float>(sqlite3_column_double(st, 6));
+        out.margin_x = sqlite3_column_int(st, 7);
+        out.justify = sqlite3_column_int(st, 8) != 0;
+        out.dark_mode = sqlite3_column_int(st, 9) != 0;
+        out.last_read_at = sqlite3_column_int64(st, 10);
         found = true;
     }
     sqlite3_finalize(st);

@@ -116,8 +116,10 @@ bool KoboDisplay::init() {
         return false;
     }
 
-    width_ = static_cast<int>(vinfo.xres);
-    height_ = static_cast<int>(vinfo.yres);
+    phys_width_ = static_cast<int>(vinfo.xres);
+    phys_height_ = static_cast<int>(vinfo.yres);
+    width_ = phys_width_;
+    height_ = phys_height_;
     bpp_ = vinfo.bits_per_pixel;
     line_length_ = finfo.line_length;
     fb_size_ = finfo.smem_len;
@@ -167,6 +169,50 @@ void KoboDisplay::set_dark_mode(bool enabled) {
 void KoboDisplay::set_rotation(int degrees) {
     int r = ((degrees % 360) + 360) % 360;
     rotation_ = (r == 90 || r == 180 || r == 270) ? r : 0;
+    int new_w = (rotation_ == 90 || rotation_ == 270) ? phys_height_ : phys_width_;
+    int new_h = (rotation_ == 90 || rotation_ == 270) ? phys_width_ : phys_height_;
+    if (new_w != width_ || new_h != height_) {
+        width_ = new_w;
+        height_ = new_h;
+        canvas_.assign(static_cast<std::size_t>(width_) * height_, 0x00FFFFFFu);
+    }
+}
+
+void KoboDisplay::map_logical_to_physical(int lx, int ly, int& px, int& py) const {
+    switch (rotation_) {
+        case 90:
+            // Exact inverse of touch transform: out_x = H - 1 - ny, out_y = nx
+            px = ly;
+            py = phys_height_ - 1 - lx;
+            break;
+        case 180:
+            // Exact inverse of touch transform: out_x = W - 1 - nx, out_y = H - 1 - ny
+            px = phys_width_ - 1 - lx;
+            py = phys_height_ - 1 - ly;
+            break;
+        case 270:
+            // Exact inverse of touch transform: out_x = ny, out_y = W - 1 - nx
+            px = phys_width_ - 1 - ly;
+            py = lx;
+            break;
+        default:
+            px = lx;
+            py = ly;
+            break;
+    }
+}
+
+Rect KoboDisplay::logical_rect_to_physical(const Rect& r) const {
+    if (r.empty()) return {};
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    map_logical_to_physical(r.x, r.y, x0, y0);
+    map_logical_to_physical(r.x + r.w - 1, r.y + r.h - 1, x1, y1);
+    int min_x = std::min(x0, x1);
+    int max_x = std::max(x0, x1);
+    int min_y = std::min(y0, y1);
+    int max_y = std::max(y0, y1);
+    Rect out{min_x, min_y, max_x - min_x + 1, max_y - min_y + 1};
+    return out.intersected({0, 0, phys_width_, phys_height_});
 }
 
 void KoboDisplay::clear(uint8_t gray) {
@@ -179,36 +225,67 @@ void KoboDisplay::clear(uint8_t gray) {
 void KoboDisplay::blit_region_to_fb(const Rect& r) {
     if (!fb_map_) return;
 
-    for (int y = r.y; y < r.y + r.h; ++y) {
-        const uint32_t* src_row = canvas_.data() + static_cast<std::size_t>(y) * width_;
-        uint8_t* dst_row =
-            fb_map_ + (static_cast<std::size_t>(yoffset_) + static_cast<std::size_t>(y)) * line_length_;
+    if (rotation_ == 0) {
+        for (int y = r.y; y < r.y + r.h; ++y) {
+            const uint32_t* src_row = canvas_.data() + static_cast<std::size_t>(y) * width_;
+            uint8_t* dst_row =
+                fb_map_ + (static_cast<std::size_t>(yoffset_) + static_cast<std::size_t>(y)) * line_length_;
 
-        if (bpp_ == 32) {
-            uint32_t* dst = reinterpret_cast<uint32_t*>(dst_row);
-            for (int x = r.x; x < r.x + r.w; ++x) {
-                uint32_t px = src_row[x] & 0x00FFFFFFu;
-                if (dark_mode_) px = (~px) & 0x00FFFFFFu;
-                dst[x] = px | 0xFF000000u;
+            if (bpp_ == 32) {
+                uint32_t* dst = reinterpret_cast<uint32_t*>(dst_row);
+                for (int x = r.x; x < r.x + r.w; ++x) {
+                    uint32_t px = src_row[x] & 0x00FFFFFFu;
+                    if (dark_mode_) px = (~px) & 0x00FFFFFFu;
+                    dst[x] = px | 0xFF000000u;
+                }
+            } else if (bpp_ == 16) {
+                uint16_t* dst = reinterpret_cast<uint16_t*>(dst_row);
+                for (int x = r.x; x < r.x + r.w; ++x) {
+                    uint32_t px = src_row[x] & 0x00FFFFFFu;
+                    if (dark_mode_) px = (~px) & 0x00FFFFFFu;
+                    uint16_t red = static_cast<uint16_t>((px >> 19) & 0x1Fu);
+                    uint16_t grn = static_cast<uint16_t>((px >> 10) & 0x3Fu);
+                    uint16_t blu = static_cast<uint16_t>((px >> 3) & 0x1Fu);
+                    dst[x] = static_cast<uint16_t>((red << 11) | (grn << 5) | blu);
+                }
+            } else if (bpp_ == 8) {
+                for (int x = r.x; x < r.x + r.w; ++x) {
+                    uint32_t px = src_row[x] & 0x00FFFFFFu;
+                    if (dark_mode_) px = (~px) & 0x00FFFFFFu;
+                    uint8_t red = static_cast<uint8_t>((px >> 16) & 0xFFu);
+                    uint8_t grn = static_cast<uint8_t>((px >> 8) & 0xFFu);
+                    uint8_t blu = static_cast<uint8_t>(px & 0xFFu);
+                    dst_row[x] = static_cast<uint8_t>((red * 77u + grn * 150u + blu * 29u) >> 8);
+                }
             }
-        } else if (bpp_ == 16) {
-            uint16_t* dst = reinterpret_cast<uint16_t*>(dst_row);
-            for (int x = r.x; x < r.x + r.w; ++x) {
-                uint32_t px = src_row[x] & 0x00FFFFFFu;
-                if (dark_mode_) px = (~px) & 0x00FFFFFFu;
+        }
+        return;
+    }
+
+    for (int ly = r.y; ly < r.y + r.h; ++ly) {
+        const uint32_t* src_row = canvas_.data() + static_cast<std::size_t>(ly) * width_;
+        for (int lx = r.x; lx < r.x + r.w; ++lx) {
+            int dx = 0, dy = 0;
+            map_logical_to_physical(lx, ly, dx, dy);
+            if (dx < 0 || dx >= phys_width_ || dy < 0 || dy >= phys_height_) continue;
+
+            uint32_t px = src_row[lx] & 0x00FFFFFFu;
+            if (dark_mode_) px = (~px) & 0x00FFFFFFu;
+
+            uint8_t* dst_row =
+                fb_map_ + (static_cast<std::size_t>(yoffset_) + static_cast<std::size_t>(dy)) * line_length_;
+            if (bpp_ == 32) {
+                reinterpret_cast<uint32_t*>(dst_row)[dx] = px | 0xFF000000u;
+            } else if (bpp_ == 16) {
                 uint16_t red = static_cast<uint16_t>((px >> 19) & 0x1Fu);
                 uint16_t grn = static_cast<uint16_t>((px >> 10) & 0x3Fu);
                 uint16_t blu = static_cast<uint16_t>((px >> 3) & 0x1Fu);
-                dst[x] = static_cast<uint16_t>((red << 11) | (grn << 5) | blu);
-            }
-        } else if (bpp_ == 8) {
-            for (int x = r.x; x < r.x + r.w; ++x) {
-                uint32_t px = src_row[x] & 0x00FFFFFFu;
-                if (dark_mode_) px = (~px) & 0x00FFFFFFu;
+                reinterpret_cast<uint16_t*>(dst_row)[dx] = static_cast<uint16_t>((red << 11) | (grn << 5) | blu);
+            } else if (bpp_ == 8) {
                 uint8_t red = static_cast<uint8_t>((px >> 16) & 0xFFu);
                 uint8_t grn = static_cast<uint8_t>((px >> 8) & 0xFFu);
                 uint8_t blu = static_cast<uint8_t>(px & 0xFFu);
-                dst_row[x] = static_cast<uint8_t>((red * 77u + grn * 150u + blu * 29u) >> 8);
+                dst_row[dx] = static_cast<uint8_t>((red * 77u + grn * 150u + blu * 29u) >> 8);
             }
         }
     }
@@ -322,7 +399,7 @@ void KoboDisplay::flush(const Rect& region, RefreshMode mode) {
     }
 
     blit_region_to_fb(clipped);
-    send_epd_update(clipped, effective);
+    send_epd_update(logical_rect_to_physical(clipped), effective);
 
     if (effective == RefreshMode::FullCleanup) {
         ++stats_.full_refreshes;

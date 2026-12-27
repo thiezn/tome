@@ -53,6 +53,7 @@ struct SettingsCallbacks {
     std::function<void(int delta)> on_step_warmth;
     std::function<void(float pt)> on_set_font_size;
     std::function<void(render::FontFamily fam)> on_set_font_family;
+    std::function<void(const std::string& name)> on_set_font_name;
     std::function<void(bool dark)> on_set_dark_mode;
     std::function<void(hal::OrientationLock lock)> on_set_orientation_lock;
     std::function<void(int deg, bool auto_rot)> on_set_rotation;
@@ -68,6 +69,7 @@ struct SettingsCallbacks {
     std::function<void(const std::string& msg)> on_toast;
     std::function<float()> get_font_size_pt;
     std::function<render::FontFamily()> get_font_family;
+    std::function<std::string()> get_font_name;
     std::function<hal::OrientationLock()> get_orientation_lock;
     std::function<int()> get_rotation_deg;
     std::function<bool()> get_auto_rotation;

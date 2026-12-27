@@ -42,6 +42,7 @@ struct ShapedRun {
     std::vector<ShapedGlyph> glyphs;
     float total_advance = 0.0f;
     FontFamily family = FontFamily::Serif;
+    std::string family_name;
     FontStyle style = FontStyle::Regular;
     int size_px = 24;
 };
@@ -63,14 +64,24 @@ public:
     bool init();
     bool ready() const { return ready_; }
 
+    // Recursively load external .ttf/.otf fonts (canonical Regular/Bold/Italic/BoldItalic).
+    int load_fonts_dir(const std::string& dir);
+    std::vector<std::string> available_families() const;
+    bool has_family(const std::string& name) const;
+    std::string default_body_font() const;
+
     static int pt_to_px(float pt, int dpi);
     static const char* family_name(FontFamily family);
     static const char* style_name(FontStyle style);
 
-    FontMetrics metrics(FontFamily family, FontStyle style, int size_px);
-    ShapedRun shape_run(const std::string& utf8, FontFamily family, FontStyle style, int size_px);
-    float measure_text(const std::string& utf8, FontFamily family, FontStyle style, int size_px);
-    const GlyphBitmap* get_glyph(FontFamily family, FontStyle style, int size_px, uint32_t glyph_id);
+    FontMetrics metrics(FontFamily family, FontStyle style, int size_px,
+                        const std::string& custom_family = "");
+    ShapedRun shape_run(const std::string& utf8, FontFamily family, FontStyle style, int size_px,
+                        const std::string& custom_family = "");
+    float measure_text(const std::string& utf8, FontFamily family, FontStyle style, int size_px,
+                       const std::string& custom_family = "");
+    const GlyphBitmap* get_glyph(FontFamily family, FontStyle style, int size_px, uint32_t glyph_id,
+                                 const std::string& custom_family = "");
 
     std::size_t cache_bytes_used() const { return cache_bytes_used_; }
     std::size_t cache_hits() const { return cache_hits_; }
@@ -101,12 +112,14 @@ private:
         std::size_t bytes = 0;
     };
 
-    int face_index_for(FontFamily family, FontStyle style) const;
+    int face_index_for(FontFamily family, FontStyle style,
+                       const std::string& custom_family = "") const;
     void ensure_face_size(int face_idx, int size_px);
     void evict_if_needed(std::size_t incoming_bytes);
 
     void* ft_lib_ = nullptr;
     std::vector<FaceEntry> faces_;
+    std::vector<std::string> external_families_;
     bool ready_ = false;
 
     std::size_t cache_budget_bytes_;
