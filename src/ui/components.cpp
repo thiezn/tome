@@ -130,6 +130,51 @@ void draw_icon(render::Canvas& c, IconKind kind, const hal::Rect& box, uint32_t 
             c.draw_line(cx - r / 2, box.y + box.h - 3, cx, cy + r / 3, color, t);
             c.draw_line(cx + r / 2, box.y + box.h - 3, cx, cy + r / 3, color, t);
             break;
+
+        case IconKind::Search: {
+            int cr = std::max(4, r * 2 / 3);
+            int lcx = cx - r / 5;
+            int lcy = cy - r / 5;
+            c.draw_circle(lcx, lcy, cr, color, t);
+            c.draw_line(lcx + cr * 3 / 4, lcy + cr * 3 / 4, box.x + box.w - 3, box.y + box.h - 3,
+                        color, t);
+            break;
+        }
+
+        case IconKind::Book:
+            c.draw_rect({box.x + 4, box.y + 3, box.w - 8, box.h - 6}, color, t);
+            c.draw_vline(box.x + 10, box.y + 3, box.h - 6, color, std::max(1, t - 1));
+            c.draw_hline(box.x + 14, cy - 3, std::max(4, box.w - 22), color, std::max(1, t - 1));
+            c.draw_hline(box.x + 14, cy + 4, std::max(4, box.w - 26), color, std::max(1, t - 1));
+            break;
+
+        case IconKind::Download:
+            c.draw_vline(cx, box.y + 3, box.h * 2 / 3, color, t);
+            c.draw_line(cx - r / 2, cy + 2, cx, box.y + box.h * 2 / 3 + 2, color, t);
+            c.draw_line(cx + r / 2, cy + 2, cx, box.y + box.h * 2 / 3 + 2, color, t);
+            c.draw_hline(box.x + 4, box.y + box.h - 4, box.w - 8, color, t);
+            break;
+
+        case IconKind::Star: {
+            c.draw_line(cx, box.y + 3, cx + r / 3, cy - r / 5, color, t);
+            c.draw_line(cx + r / 3, cy - r / 5, box.x + box.w - 3, cy - r / 5, color, t);
+            c.draw_line(box.x + box.w - 3, cy - r / 5, cx + r / 2, cy + r / 4, color, t);
+            c.draw_line(cx + r / 2, cy + r / 4, cx + r * 2 / 3, box.y + box.h - 3, color, t);
+            c.draw_line(cx + r * 2 / 3, box.y + box.h - 3, cx, cy + r / 2, color, t);
+            c.draw_line(cx, cy + r / 2, cx - r * 2 / 3, box.y + box.h - 3, color, t);
+            c.draw_line(cx - r * 2 / 3, box.y + box.h - 3, cx - r / 2, cy + r / 4, color, t);
+            c.draw_line(cx - r / 2, cy + r / 4, box.x + 3, cy - r / 5, color, t);
+            c.draw_line(box.x + 3, cy - r / 5, cx - r / 3, cy - r / 5, color, t);
+            c.draw_line(cx - r / 3, cy - r / 5, cx, box.y + 3, color, t);
+            break;
+        }
+
+        case IconKind::Globe:
+            c.draw_circle(cx, cy, r, color, t);
+            c.draw_hline(cx - r, cy, r * 2, color, std::max(1, t - 1));
+            c.draw_vline(cx, cy - r, r * 2, color, std::max(1, t - 1));
+            c.draw_circle(cx, cy, std::max(3, r / 2), color, std::max(1, t - 1));
+            break;
     }
 }
 
@@ -566,6 +611,96 @@ void draw_keyboard_modal(render::Canvas& c, render::FontManager& fonts, const Pa
                     kb.close();
                     if (cb) cb(val);
                 }, "kb_save");
+}
+
+void draw_chip_bar(render::Canvas& c, render::FontManager& fonts, const Palette& pal,
+                   HitRegistry& hits, const hal::Rect& r,
+                   const std::vector<std::string>& labels, int selected_idx,
+                   int font_px, std::function<void(int)> on_select,
+                   const std::string& tag_prefix) {
+    if (labels.empty() || r.empty()) return;
+    int gap = std::max(6, r.h / 6);
+    int n = static_cast<int>(labels.size());
+    int chip_w = (r.w - gap * (n - 1)) / n;
+    if (chip_w < 20) return;
+
+    int x = r.x;
+    for (int i = 0; i < n; ++i) {
+        int cw = (i == n - 1) ? (r.x + r.w - x) : chip_w;
+        hal::Rect cr{x, r.y, cw, r.h};
+        bool sel = (i == selected_idx);
+        draw_button(c, fonts, pal, hits, cr, labels[static_cast<std::size_t>(i)],
+                    sel ? ButtonStyle::Solid : ButtonStyle::Outline, font_px,
+                    [on_select, i]() {
+                        if (on_select) on_select(i);
+                    },
+                    tag_prefix + "_" + std::to_string(i), 2);
+        x += cw + gap;
+    }
+}
+
+void draw_status_banner(render::Canvas& c, render::FontManager& fonts, const Palette& pal,
+                        HitRegistry& hits, const hal::Rect& r,
+                        uint32_t accent_color, const std::string& title,
+                        const std::string& subtitle, float scale,
+                        const std::string& action_label,
+                        std::function<void()> on_action,
+                        const std::string& action_tag) {
+    if (r.empty()) return;
+    c.fill_rect(r, pal.surface);
+    c.draw_rect(r, pal.border_light, 2);
+    int stripe_w = std::max(4, scaled_px(scale, 8));
+    c.fill_rect({r.x, r.y, stripe_w, r.h}, accent_color);
+
+    int pad_x = scaled_px(scale, 18);
+    int tx = r.x + stripe_w + pad_x;
+    int right_edge = r.x + r.w - pad_x;
+
+    if (!action_label.empty() && on_action) {
+        int btn_w = std::min(r.w / 3, scaled_px(scale, 220));
+        int btn_h = std::max(28, r.h - scaled_px(scale, 24));
+        if (btn_h > r.h - 8) btn_h = r.h - 8;
+        int by = r.y + (r.h - btn_h) / 2;
+        hal::Rect br{right_edge - btn_w, by, btn_w, btn_h};
+        draw_button(c, fonts, pal, hits, br, action_label, ButtonStyle::Outline,
+                    scaled_px(scale, 22), std::move(on_action), action_tag, 2);
+        right_edge = br.x - pad_x;
+    }
+
+    int avail_w = std::max(40, right_edge - tx);
+    int title_px = scaled_px(scale, 24);
+    int sub_px = scaled_px(scale, 20);
+
+    std::string t = title;
+    while (t.size() > 4 &&
+           fonts.measure_text(t, render::FontFamily::Sans, render::FontStyle::Regular,
+                              static_cast<float>(title_px)) > static_cast<float>(avail_w)) {
+        t.resize(t.size() - 4);
+        t += "...";
+    }
+
+    if (subtitle.empty()) {
+        float baseline = static_cast<float>(r.y + (r.h + title_px * 3 / 4) / 2);
+        c.draw_text(static_cast<float>(tx), baseline, t, fonts,
+                    render::FontFamily::Sans, render::FontStyle::Regular,
+                    static_cast<float>(title_px), pal.ink);
+    } else {
+        std::string sub = subtitle;
+        while (sub.size() > 4 &&
+               fonts.measure_text(sub, render::FontFamily::Sans, render::FontStyle::Regular,
+                                  static_cast<float>(sub_px)) > static_cast<float>(avail_w)) {
+            sub.resize(sub.size() - 4);
+            sub += "...";
+        }
+        float t_y = static_cast<float>(r.y + r.h * 40 / 100 + title_px / 4);
+        float s_y = static_cast<float>(r.y + r.h * 74 / 100 + sub_px / 4);
+        c.draw_text(static_cast<float>(tx), t_y, t, fonts,
+                    render::FontFamily::Sans, render::FontStyle::Regular,
+                    static_cast<float>(title_px), pal.ink);
+        c.draw_text(static_cast<float>(tx), s_y, sub, fonts,
+                    render::FontFamily::Sans, render::FontStyle::Regular,
+                    static_cast<float>(sub_px), pal.muted);
+    }
 }
 
 }  // namespace tome::ui

@@ -38,6 +38,7 @@ App::App(hal::DisplayHAL& display, hal::InputHAL& input, hal::FrontlightHAL& fro
       power_wifi_(power_wifi),
       bluetooth_(bluetooth),
       config_(std::move(config)),
+      books_api_(&power_wifi_),
       opds_(power_wifi_) {
     if (ssh_service) {
         ssh_service_ = ssh_service;
@@ -57,6 +58,7 @@ App::App(hal::DisplayHAL& display, hal::InputHAL& input, hal::FrontlightHAL& fro
 
     settings_view_ = std::make_unique<SettingsView>(
         display_, frontlight_, power_wifi_, bluetooth_, *ssh_service_, gestures_, db_, fonts_);
+    online_books_view_ = std::make_unique<OnlineBooksView>(books_api_, fonts_);
     wire_settings_callbacks();
 }
 
@@ -71,6 +73,94 @@ void App::wire_settings_callbacks() {
     };
     cbs.on_open_opds = [this]() {
         set_view(AppView::Opds);
+    };
+    cbs.on_open_online_books = [this]() {
+        sync_books_api_from_settings();
+        online_books_view_->open(OnlineTab::Popular, false);
+        set_view(AppView::OnlineBooks);
+    };
+    cbs.on_books_api_login = [this]() {
+        sync_books_api_from_settings();
+        auto& st = settings_view_->state();
+        if (st.books_api_email.empty() || st.books_api_password.empty()) {
+            show_toast("Enter email & password first");
+            return;
+        }
+        BusyScope busy(*this, "Signing in...");
+        auto res = books_api_.login(st.books_api_email, st.books_api_password);
+        if (res.ok) {
+            st.books_api_user_id = res.user_id;
+            st.books_api_user_key = res.user_key;
+            st.books_api_base_url = books_api_.base_url();
+            st.books_api_status_text = "Signed in via " + res.endpoint_used;
+            auto q = books_api_.get_download_quota();
+            if (q.ok) {
+                st.books_api_quota_text = "Quota: " + std::to_string(q.quota.downloads_today) +
+                                          "/" + std::to_string(q.quota.downloads_limit);
+            }
+            save_settings();
+            show_toast("Signed in");
+        } else {
+            st.books_api_status_text = res.error;
+            show_toast("Sign-in failed");
+        }
+    };
+    cbs.on_books_api_logout = [this]() {
+        auto& st = settings_view_->state();
+        st.books_api_user_id.clear();
+        st.books_api_user_key.clear();
+        st.books_api_quota_text.clear();
+        st.books_api_status_text = "Signed out";
+        books_api_.clear_auth();
+        save_settings();
+        show_toast("Signed out");
+    };
+    cbs.on_books_api_test_connection = [this]() {
+        sync_books_api_from_settings();
+        auto& st = settings_view_->state();
+        BusyScope busy(*this, "Checking API domain...");
+        auto hc = books_api_.health_check(st.books_api_base_url);
+        if (hc.ok) {
+            if (!hc.redirected_base_url.empty()) {
+                st.books_api_base_url = hc.redirected_base_url;
+                books_api_.set_base_url(hc.redirected_base_url);
+                save_settings();
+            }
+            st.books_api_status_text = "Connected (OK)";
+            show_toast("API reachable");
+        } else {
+            st.books_api_status_text = hc.error;
+            show_toast("API unreachable");
+        }
+    };
+    cbs.on_books_api_discover_domain = [this]() {
+        sync_books_api_from_settings();
+        auto& st = settings_view_->state();
+        auto recs = db_.list_api_domains();
+        std::vector<net::ApiDomain> doms;
+        doms.reserve(recs.size());
+        for (const auto& r : recs) {
+            doms.push_back({r.domain, r.content_available, r.is_redirector, r.is_custom, r.blocked_until});
+        }
+        BusyScope busy(*this, "Discovering working domain...");
+        auto dr = books_api_.discover_domain(doms);
+        int64_t blocked_until = static_cast<int64_t>(
+            std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count()) +
+            net::kBlockedMirrorTtlSec;
+        for (const auto& bad : dr.newly_blocked_domains) {
+            db_.set_api_domain_blocked_until(bad, blocked_until);
+        }
+        if (dr.ok) {
+            st.books_api_base_url = dr.working_base_url;
+            books_api_.set_base_url(dr.working_base_url);
+            st.books_api_status_text = "Discovered: " + dr.working_base_url;
+            save_settings();
+            show_toast("Found working domain");
+        } else {
+            st.books_api_status_text = dr.error;
+            show_toast("No reachable domain");
+        }
     };
     cbs.on_step_brightness = [this](int delta) { step_brightness(delta); };
     cbs.on_step_warmth = [this](int delta) { step_warmth(delta); };
@@ -87,11 +177,6 @@ void App::wire_settings_callbacks() {
     cbs.on_toggle_wifi_quick = [this]() { toggle_wifi(); };
     cbs.on_toggle_bt_quick = [this]() { toggle_bluetooth(); };
     cbs.on_bt_device_connected = [this]() { input_.rescan_devices(); };
-    cbs.on_sync_now = [this]() {
-        hal::WifiGuard guard(power_wifi_);
-        if (guard.active) show_toast("Sync completed");
-        else show_toast("Wi-Fi unavailable");
-    };
     cbs.on_full_refresh = [this]() {
         display_.flush_full(hal::RefreshMode::FullCleanup);
         show_toast("Refreshed");
@@ -131,6 +216,41 @@ void App::wire_settings_callbacks() {
     cbs.get_rotation_deg = [this]() { return screen_rotation_; };
     cbs.get_auto_rotation = [this]() { return auto_rotation_; };
     settings_view_->set_callbacks(std::move(cbs));
+
+    OnlineBooksCallbacks ocbs;
+    ocbs.on_back = [this]() { set_view(AppView::Library); };
+    ocbs.on_open_api_settings = [this]() {
+        settings_view_->open(SettingsTab::Connectivity);
+        settings_view_->push_route(SettingsRoute::BooksApi, "Books API");
+        set_view(AppView::Settings);
+    };
+    ocbs.get_download_dir = [this]() -> std::string {
+        const auto& d = settings_view_->state().books_api_download_dir;
+        if (!d.empty()) return d;
+        return (std::filesystem::path(config_.library_dir) / "Downloads").string();
+    };
+    ocbs.on_book_downloaded = [this](const std::string& local_path, bool open_now) {
+        db_.scan_library_dir(config_.library_dir);
+        refresh_library_lists();
+        if (open_now) {
+            open_book(local_path);
+        }
+    };
+    ocbs.on_toast = [this](const std::string& msg) { show_toast(msg); };
+    ocbs.on_busy_begin = [this](const std::string& msg) { show_busy_indicator(msg); };
+    ocbs.on_busy_end = [this]() { clear_busy_indicator(); };
+    online_books_view_->set_callbacks(std::move(ocbs));
+}
+
+void App::sync_books_api_from_settings() {
+    const auto& st = settings_view_->state();
+    net::ApiSession s;
+    s.base_url = st.books_api_base_url;
+    s.email = st.books_api_email;
+    s.password = st.books_api_password;
+    s.user_id = st.books_api_user_id;
+    s.user_key = st.books_api_user_key;
+    books_api_.set_session(s);
 }
 
 void App::set_view(AppView v) {
@@ -242,9 +362,19 @@ void App::load_settings() {
     power_wifi_.set_idle_timeout_sec(
         st.wifi_idle_timeout_sec > 0 ? st.wifi_idle_timeout_sec : 86400);
 
-    st.book_sync_url = db_.get_setting("book_sync_url", st.book_sync_url);
-    st.book_sync_token = db_.get_setting("book_sync_token", "");
-    st.book_sync_auto = (db_.get_setting("book_sync_auto", "0") == "1");
+    auto doms = db_.list_api_domains();
+    std::string default_api_url = doms.empty()
+                                      ? "https://thieznbooksapi.sk"
+                                      : net::BooksApiClient::normalize_base_url(doms.front().domain);
+    st.books_api_base_url = db_.get_setting("books_api_base_url", default_api_url);
+    st.books_api_email = db_.get_setting("books_api_email", "");
+    st.books_api_password = db_.get_setting("books_api_password", "");
+    st.books_api_user_id = db_.get_setting("books_api_user_id", "");
+    st.books_api_user_key = db_.get_setting("books_api_user_key", "");
+    st.books_api_download_dir = db_.get_setting(
+        "books_api_download_dir",
+        (std::filesystem::path(config_.library_dir) / "Downloads").string());
+    sync_books_api_from_settings();
 
     ssh_service_->set_port(std::stoi(db_.get_setting("ssh_port", "2222")));
     std::string ssh_auth = db_.get_setting("ssh_auth_mode", "key");
@@ -306,9 +436,13 @@ void App::save_settings() {
 
     const auto& st = settings_view_->state();
     db_.set_setting("wifi_idle_timeout_sec", std::to_string(st.wifi_idle_timeout_sec));
-    db_.set_setting("book_sync_url", st.book_sync_url);
-    db_.set_setting("book_sync_token", st.book_sync_token);
-    db_.set_setting("book_sync_auto", st.book_sync_auto ? "1" : "0");
+    db_.set_setting("books_api_base_url", st.books_api_base_url);
+    db_.set_setting("books_api_email", st.books_api_email);
+    db_.set_setting("books_api_password", st.books_api_password);
+    db_.set_setting("books_api_user_id", st.books_api_user_id);
+    db_.set_setting("books_api_user_key", st.books_api_user_key);
+    db_.set_setting("books_api_download_dir", st.books_api_download_dir);
+    sync_books_api_from_settings();
     db_.set_setting("ssh_port", std::to_string(ssh_service_->port()));
     std::string ssh_auth_str = "key";
     if (ssh_service_->auth_mode() == hal::SshAuthMode::PasswordAndKey) {
@@ -1237,6 +1371,14 @@ void App::handle_event(const hal::InputEvent& ev) {
                     render();
                     return;
                 }
+                if (current_category_.empty() && act.y < 145 &&
+                    act.x >= w - 500 && act.x < w - 290) {
+                    sync_books_api_from_settings();
+                    online_books_view_->open(OnlineTab::Popular, false);
+                    set_view(AppView::OnlineBooks);
+                    render();
+                    return;
+                }
                 constexpr std::size_t kPerPage = 10;
                 if (current_category_.empty()) {
                     std::size_t total_rows = categories_.size() + 1;
@@ -1303,6 +1445,12 @@ void App::handle_event(const hal::InputEvent& ev) {
             }
             if (view_ == AppView::Toc) {
                 if (toc_hits_.dispatch(act.x, act.y)) {
+                    render();
+                }
+                return;
+            }
+            if (view_ == AppView::OnlineBooks) {
+                if (online_books_view_->handle_tap(act.x, act.y, w, h)) {
                     render();
                 }
                 return;
@@ -1556,6 +1704,12 @@ void App::render_library() {
         c.draw_text(static_cast<float>(folders_btn.x + 34), static_cast<float>(folders_btn.y + 49),
                     "Folders", fonts_, render::FontFamily::Sans, render::FontStyle::Regular, 34,
                     0x00141414u);
+    } else {
+        hal::Rect online_btn{w - 480, 48, 190, 74};
+        c.draw_rect(online_btn, 0x001B4F9Cu, 2);
+        c.draw_text(static_cast<float>(online_btn.x + 42), static_cast<float>(online_btn.y + 49),
+                    "Online", fonts_, render::FontFamily::Sans, render::FontStyle::Regular, 34,
+                    0x001B4F9Cu);
     }
 
     c.draw_hline(80, 145, w - 160, 0x00333333u, 3);
@@ -1749,6 +1903,30 @@ void App::render_toc() {
     last_toc_page_ = toc_page_;
 }
 
+void App::render_online_books() {
+    const int w = display_.width();
+    const int h = display_.height();
+    render::Canvas c(display_.framebuffer(), w, h);
+    online_books_view_->render(c, w, h);
+    draw_toast(c);
+
+    const OnlineTab tab = online_books_view_->active_tab();
+    const OnlineSubView sv = online_books_view_->sub_view();
+    const int pg = online_books_view_->current_page();
+    const bool kb = online_books_view_->keyboard_open();
+    const bool full = (last_rendered_view_ != AppView::OnlineBooks ||
+                       last_online_tab_ != tab ||
+                       last_online_sub_view_ != sv ||
+                       last_online_page_ != pg ||
+                       last_online_keyboard_open_ != kb);
+    display_.flush_full(full ? hal::RefreshMode::FullCleanup : hal::RefreshMode::StandardText);
+    last_rendered_view_ = AppView::OnlineBooks;
+    last_online_tab_ = tab;
+    last_online_sub_view_ = sv;
+    last_online_page_ = pg;
+    last_online_keyboard_open_ = kb;
+}
+
 void App::render_opds() {
     const int w = display_.width();
     render::Canvas c(display_.framebuffer(), w, display_.height());
@@ -1791,8 +1969,9 @@ void App::render() {
     switch (view_) {
         case AppView::Reader:   render_reader(); break;
         case AppView::Library:  render_library(); break;
-        case AppView::Settings: render_settings(); break;
-        case AppView::Opds:     render_opds(); break;
+        case AppView::Settings:    render_settings(); break;
+        case AppView::OnlineBooks: render_online_books(); break;
+        case AppView::Opds:        render_opds(); break;
         case AppView::Toc:      render_toc(); break;
         case AppView::Usbms:    render_usbms(); break;
     }

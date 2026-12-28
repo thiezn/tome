@@ -91,6 +91,8 @@ endif()
 set(GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set(EMBEDDED_FONTS_HPP "${GENERATED_DIR}/embedded_fonts.hpp")
 set(EMBEDDED_FONTS_CPP "${GENERATED_DIR}/embedded_fonts.cpp")
+set(EMBEDDED_DOMAINS_HPP "${GENERATED_DIR}/embedded_domains.hpp")
+set(EMBEDDED_DOMAINS_CPP "${GENERATED_DIR}/embedded_domains.cpp")
 
 add_custom_command(
     OUTPUT "${EMBEDDED_FONTS_HPP}" "${EMBEDDED_FONTS_CPP}"
@@ -112,8 +114,22 @@ add_custom_command(
     VERBATIM
 )
 
+add_custom_command(
+    OUTPUT "${EMBEDDED_DOMAINS_HPP}" "${EMBEDDED_DOMAINS_CPP}"
+    COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/embed_domains.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/domains.json"
+            "${GENERATED_DIR}"
+    DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/embed_domains.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/domains.json"
+    COMMENT "Embedding Books API domains into C++ sources"
+    VERBATIM
+)
+
 set(TOME_CORE_SOURCES
     "${EMBEDDED_FONTS_CPP}"
+    "${EMBEDDED_DOMAINS_CPP}"
     src/hal/gesture.cpp
     src/hal/mock/mock_hal.cpp
     src/doc/document.cpp
@@ -129,9 +145,12 @@ set(TOME_CORE_SOURCES
     src/layout/hyphenator.cpp
     src/layout/paginator.cpp
     src/library/database.cpp
+    src/net/json_lite.cpp
+    src/net/books_api_client.cpp
     src/net/opds_client.cpp
     src/ui/components.cpp
     src/ui/settings_view.cpp
+    src/ui/online_books_view.cpp
     src/ui/app.cpp
 )
 

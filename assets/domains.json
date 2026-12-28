@@ -1,0 +1,13 @@
+{
+  "success": 1,
+  "domains": [
+    {
+      "domain": "thieznbooksapi.sk",
+      "contentAvailable": true,
+      "isRedirector": false
+    },
+    {
+      "domain": "mortimer.nl"
+    }
+  ]
+}

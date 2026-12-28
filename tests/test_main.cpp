@@ -6,8 +6,11 @@
 #include "hal/mock/mock_hal.hpp"
 #include "layout/hyphenator.hpp"
 #include "layout/paginator.hpp"
+#include "embedded_domains.hpp"
 #include "library/database.hpp"
 #include "library/koreader_sync.hpp"
+#include "net/books_api_client.hpp"
+#include "net/json_lite.hpp"
 #include "net/opds_client.hpp"
 #include "render/canvas.hpp"
 #include "render/font_manager.hpp"
@@ -17,12 +20,14 @@
 #include <zlib.h>
 
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -1360,6 +1365,10 @@ void test_every_screen_refresh_and_layout() {
         verify_app_view(tome::ui::AppView::Reader, "Reader");
         verify_app_view(tome::ui::AppView::Toc, "Toc", true);
         verify_app_view(tome::ui::AppView::Opds, "Opds");
+        app.online_books_view().open(tome::ui::OnlineTab::Popular, false);
+        verify_app_view(tome::ui::AppView::OnlineBooks, "OnlineBooks");
+        check_hit_registry(app.online_books_view().hit_registry(), w, h,
+                           app.online_books_view().keyboard_open(), "OnlineBooks");
         verify_app_view(tome::ui::AppView::Usbms, "Usbms");
 
         app.set_view(tome::ui::AppView::Settings);
@@ -1440,11 +1449,15 @@ void test_every_screen_refresh_and_layout() {
         app.settings_view().push_route(tome::ui::SettingsRoute::BluetoothController, "8BitDo Micro");
         verify_settings("BluetoothController");
 
-        // Book Sync API
+        // Books API & Domains Manager
         app.settings_view().open(tome::ui::SettingsTab::Connectivity);
-        verify_settings("Connectivity_sync");
-        app.settings_view().push_route(tome::ui::SettingsRoute::BookSync, "Book Sync API");
-        verify_settings("BookSync");
+        verify_settings("Connectivity_bapi");
+        app.settings_view().push_route(tome::ui::SettingsRoute::BooksApi, "Books API");
+        verify_settings("BooksApi_p1");
+        app.settings_view().set_current_page(1);
+        verify_settings("BooksApi_p2");
+        app.settings_view().push_route(tome::ui::SettingsRoute::BooksApiDomains, "API Domains");
+        verify_settings("BooksApiDomains");
 
         // SSH Daemon
         app.settings_view().open(tome::ui::SettingsTab::Connectivity);
@@ -2277,6 +2290,534 @@ return {
     fs::remove_all(dir);
 }
 
+void test_json_lite() {
+    using tome::net::JsonValue;
+    JsonValue v;
+    std::string err;
+    std::string sample = R"JSON({
+        "success": 1,
+        "flag": true,
+        "empty": null,
+        "pi": 3.14159,
+        "text": "hello \"world\"\nline2\u0021",
+        "unicode": "\u00e9",
+        "arr": [1, 2, {"nested": "ok"}]
+    })JSON";
+    CHECK(JsonValue::parse(sample, v, &err));
+    CHECK(v.is_object());
+    CHECK(v.get("success").as_int64() == 1);
+    CHECK(v.get("flag").as_bool() == true);
+    CHECK(v.get("empty").is_null());
+    CHECK(std::fabs(v.get("pi").as_double() - 3.14159) < 1e-6);
+    CHECK(v.get("text").as_string() == "hello \"world\"\nline2!");
+    CHECK(v.get("unicode").as_string() == "\xC3\xA9");
+    CHECK(v.get("arr").size() == 3);
+    CHECK(v.get("arr").at(2).get("nested").as_string() == "ok");
+    CHECK(v.get("missing").is_null());
+
+    // Round-trip dump & re-parse
+    JsonValue roundtrip;
+    CHECK(JsonValue::parse(v.dump(), roundtrip, &err));
+    CHECK(roundtrip.get("text").as_string() == "hello \"world\"\nline2!");
+
+    // Malformed JSON must fail cleanly
+    JsonValue bad;
+    CHECK(!JsonValue::parse("{unterminated", bad, &err));
+    CHECK(!JsonValue::parse("[1, 2,]", bad, &err));
+    CHECK(!JsonValue::parse("123 trailing", bad, &err));
+}
+
+void test_embedded_domains_and_db() {
+    std::size_t count = 0;
+    const auto* defs = tome::net::embedded_domains(count);
+    CHECK(defs != nullptr);
+    CHECK(count >= 2);
+    bool found_sk = false;
+    bool found_mortimer = false;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (std::string(defs[i].domain) == "thieznbooksapi.sk") found_sk = true;
+        if (std::string(defs[i].domain) == "mortimer.nl") found_mortimer = true;
+    }
+    CHECK(found_sk);
+    CHECK(found_mortimer);
+
+    fs::path dir = make_temp_dir("bapi_domains_db");
+    tome::library::Database db;
+    CHECK(db.open((dir / "tome.db").string()));
+    auto list = db.list_api_domains();
+    CHECK(list.size() == count);
+
+    CHECK(db.upsert_api_domain({"custom.example.org", true, false, true, 0}));
+    CHECK(db.list_api_domains().size() == count + 1);
+    CHECK(db.set_api_domain_blocked_until("custom.example.org", 9999999999LL));
+    bool found_custom = false;
+    for (const auto& d : db.list_api_domains()) {
+        if (d.domain == "custom.example.org") {
+            found_custom = true;
+            CHECK(d.is_custom);
+            CHECK(d.blocked_until == 9999999999LL);
+        }
+    }
+    CHECK(found_custom);
+
+    CHECK(db.delete_api_domain("custom.example.org"));
+    CHECK(db.list_api_domains().size() == count);
+
+    CHECK(db.upsert_api_domain({"another.local", true, false, true, 0}));
+    CHECK(db.reset_api_domains_to_defaults());
+    CHECK(db.list_api_domains().size() == count);
+    fs::remove_all(dir);
+}
+
+void test_books_api_helpers() {
+    using tome::net::BooksApiClient;
+    CHECK(BooksApiClient::normalize_base_url("thieznbooksapi.sk/") == "https://thieznbooksapi.sk");
+    CHECK(BooksApiClient::normalize_base_url("  http://127.0.0.1:8080/  ") == "http://127.0.0.1:8080");
+    CHECK(BooksApiClient::extract_host("https://sub.example.com:8443/path?a=1") == "sub.example.com");
+    CHECK(BooksApiClient::resolve_url("https://example.com/a/b", "/c/d") == "https://example.com/c/d");
+    CHECK(BooksApiClient::resolve_url("https://example.com/a/b", "rel.json") == "https://example.com/a/rel.json");
+    CHECK(BooksApiClient::loggable_url("https://cdn.example/f?sig=secret#x") == "https://cdn.example/f");
+    CHECK(BooksApiClient::usable_cover_url("/img/cover-not-exists.png").empty());
+    CHECK(BooksApiClient::usable_cover_url("https://example.com/collections//abc.jpg").empty());
+    CHECK(BooksApiClient::usable_cover_url("https://example.com/collections/userbooks/abc.jpg") ==
+          "https://example.com/collections/userbooks/abc.jpg");
+    CHECK(BooksApiClient::looks_like_bot_challenge("<html><title>Just a moment</title>DiamWall</html>"));
+    CHECK(!BooksApiClient::looks_like_bot_challenge(R"({"title":"Just a moment","html":"<b>hi</b>"})"));
+    CHECK(BooksApiClient::is_rate_limited("Too many logins #2. Try again later."));
+    CHECK(BooksApiClient::is_credential_rejection("Incorrect email or password"));
+    CHECK(!BooksApiClient::is_credential_rejection("Timeout"));
+}
+
+namespace {
+
+class MockHttpTransport : public tome::net::HttpTransport {
+public:
+    using Handler = std::function<tome::net::HttpResponse(const tome::net::HttpRequest&)>;
+
+    explicit MockHttpTransport(Handler h) : handler_(std::move(h)) {}
+
+    tome::net::HttpResponse send(const tome::net::HttpRequest& req) override {
+        return handler_(req);
+    }
+
+    tome::net::HttpResponse download_to_file(const tome::net::HttpRequest& req,
+                                             const std::string& temp_path,
+                                             const tome::net::ProgressCallback& progress_cb) override {
+        tome::net::HttpResponse resp = handler_(req);
+        if (!resp.transport_error.empty() && resp.status_code == 0) {
+            return resp;
+        }
+        std::ofstream ofs(temp_path, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            resp.transport_error = "Failed to open temp file: " + temp_path;
+            return resp;
+        }
+        ofs.write(resp.body.data(), static_cast<std::streamsize>(resp.body.size()));
+        ofs.close();
+        resp.bytes_received = resp.body.size();
+        if (progress_cb) {
+            progress_cb(resp.bytes_received, resp.bytes_received);
+        }
+        return resp;
+    }
+
+private:
+    Handler handler_;
+};
+
+std::string find_req_header(const tome::net::HttpRequest& req, const std::string& lower_name) {
+    for (const auto& kv : req.headers) {
+        std::string k = kv.first;
+        std::transform(k.begin(), k.end(), k.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (k == lower_name) return kv.second;
+    }
+    return "";
+}
+
+}  // namespace
+
+void test_books_api_e2e() {
+    using tome::net::BooksApiClient;
+    using tome::net::HttpRequest;
+    using tome::net::HttpResponse;
+
+    const std::string kBase = "https://mock.booksapi.test";
+    const std::string kCdnBase = "https://cdn.otherhost.test";
+
+    bool rpc_decline = false;
+    bool rpc_rate_limit = false;
+    bool search_deny_once = false;
+    bool search_429 = false;
+    bool dl_html_quota = false;
+    bool dl_empty = false;
+    bool health_bot_challenge = false;
+    bool health_waf_307 = false;
+    bool health_downgrade = false;
+    int eapi_login_hits = 0;
+
+    std::string last_search_body;
+    std::string last_search_source;
+    std::string last_search_cookie;
+    std::string last_waf_cookie;
+    std::string last_cdn_cookie;
+    bool saw_cdn_request = false;
+
+    auto transport = std::make_shared<MockHttpTransport>([&](const HttpRequest& req) -> HttpResponse {
+        std::string path = BooksApiClient::extract_path(req.url);
+        std::string host = BooksApiClient::extract_host(req.url);
+
+        if (host == "cdn.otherhost.test" && path == "/dl/101") {
+            saw_cdn_request = true;
+            last_cdn_cookie = find_req_header(req, "cookie");
+            if (dl_html_quota) {
+                return {200, {{"content-type", "text/html; charset=utf-8"}},
+                        "<html>Daily limit reached</html>", "", 0, 0.01};
+            }
+            if (dl_empty) {
+                return {200, {{"content-type", "text/plain"}}, "", "", 0, 0.01};
+            }
+            return {200, {{"content-type", "text/plain"}},
+                    "Chapter 1\n\nThis is a downloaded test book.", "", 0, 0.01};
+        }
+
+        if (path == "/eapi/info/ok") {
+            if (health_downgrade) {
+                return {302, {{"location", "http://mock.booksapi.test/eapi/info/ok"}}, "", "", 0, 0.01};
+            }
+            if (health_waf_307) {
+                std::string ck = find_req_header(req, "cookie");
+                last_waf_cookie = ck;
+                if (ck.find("waf_token=ok123") == std::string::npos) {
+                    return {307,
+                            {{"location", "/eapi/info/ok"},
+                             {"set-cookie", "waf_token=ok123; Path=/; HttpOnly; SameSite=Lax"}},
+                            "", "", 0, 0.01};
+                }
+                return {200, {{"content-type", "application/json"}}, R"({"success":1})", "", 0, 0.01};
+            }
+            if (health_bot_challenge) {
+                return {513, {{"content-type", "text/html"}},
+                        "<html><title>Verifying your browser</title>DiamWall</html>", "", 0, 0.01};
+            }
+            return {200, {{"content-type", "application/json"}}, R"({"success":1})", "", 0, 0.02};
+        }
+        if (path == "/rpc.php") {
+            if (rpc_rate_limit) {
+                return {200, {{"content-type", "application/json"}},
+                        R"({"errors":["Too many logins #2. Try again later."],"response":{}})", "", 0, 0.01};
+            }
+            if (rpc_decline) {
+                return {200, {{"content-type", "application/json"}},
+                        R"({"errors":[],"response":{"validationError":true,"message":"Bad rpc"}})", "", 0, 0.01};
+            }
+            return {200, {{"content-type", "application/json"}},
+                    R"({"errors":[],"response":{"user_id":4242,"user_key":"key_abc"}})", "", 0, 0.01};
+        }
+        if (path == "/eapi/user/login") {
+            ++eapi_login_hits;
+            return {200, {{"content-type", "application/json"}},
+                    R"({"success":1,"user":{"id":777,"remix_userkey":"eapi_key"}})", "", 0, 0.01};
+        }
+        if (path == "/eapi/book/search") {
+            last_search_body = req.body;
+            last_search_source = find_req_header(req, "source");
+            last_search_cookie = find_req_header(req, "cookie");
+            if (search_429) {
+                return {429, {{"content-type", "application/json"}}, "", "", 0, 0.01};
+            }
+            if (search_deny_once) {
+                search_deny_once = false;
+                return {400, {{"content-type", "application/json"}},
+                        R"({"success":0,"error":"Access denied"})", "", 0, 0.01};
+            }
+            return {200, {{"content-type", "application/json"}},
+                    R"({"books":[{"id":"101","hash":"h101","title":"Public Domain Essay","author":"Jane Doe","year":"2024","extension":"txt","filesize":2048,"language":"english","description":"A clean test book."}],"pagination":{"total_items":1}})",
+                    "", 0, 0.01};
+        }
+        if (path == "/eapi/book/most-popular") {
+            return {200, {{"content-type", "application/json"}},
+                    R"({"success":1,"books":[{"id":"202","hash":"h202","title":"Popular Classics","author":"John Smith","extension":"epub","filesizeString":"1.2 MB","language":"english"}]})",
+                    "", 0, 0.01};
+        }
+        if (path == "/eapi/user/book/recommended") {
+            return {200, {{"content-type", "application/json"}},
+                    R"({"success":1,"books":[{"id":"303","hash":"h303","title":"Recommended Read","author":"Ada Lovelace","extension":"txt"}]})",
+                    "", 0, 0.01};
+        }
+        if (path == "/eapi/book/101/h101") {
+            return {200, {{"content-type", "application/json"}},
+                    R"({"success":1,"book":{"id":"101","hash":"h101","title":"Public Domain Essay","author":"Jane Doe","extension":"txt","description":"Full expanded description.","pages":"120","publisher":"Open Press"}})",
+                    "", 0, 0.01};
+        }
+        if (path == "/eapi/book/101/h101/similar") {
+            return {200, {{"content-type", "application/json"}},
+                    R"({"success":1,"books":[{"id":"404","hash":"h404","title":"Similar Book","author":"Alan Turing","extension":"pdf"}]})",
+                    "", 0, 0.01};
+        }
+        if (path == "/papi/comments/book/101/0") {
+            return {200, {{"content-type", "application/json"}},
+                    R"({"success":1,"comments":[{"user_name":"Bob","text":"Great read!","date":"2026-01-01"}]})",
+                    "", 0, 0.01};
+        }
+        if (path == "/eapi/user/book/saved") {
+            return {200, {{"content-type", "application/json"}},
+                    R"({"success":1,"books":[{"id":"101","hash":"h101","title":"Saved Book","author":"Jane Doe","extension":"txt"}],"pagination":{"current":1,"total_pages":1}})",
+                    "", 0, 0.01};
+        }
+        if (path == "/eapi/user/book/downloaded") {
+            return {200, {{"content-type", "application/json"}},
+                    R"({"success":1,"books":[{"id":"101","hash":"h101","title":"Downloaded Book","author":"Jane Doe","extension":"txt"}],"pagination":{"current":1,"total_pages":1}})",
+                    "", 0, 0.01};
+        }
+        if (path == "/eapi/user/book/101/save" || path == "/eapi/user/book/101/unsave" ||
+            path == "/eapi/user/book/101/delete") {
+            return {200, {{"content-type", "application/json"}}, R"({"success":1})", "", 0, 0.01};
+        }
+        if (path == "/papi/booklist/current-user/0") {
+            return {200, {{"content-type", "application/json"}},
+                    R"({"success":1,"list":[{"id":55,"title":"Philosophy","books_count":1}]})",
+                    "", 0, 0.01};
+        }
+        if (path == "/papi/booklist/55/get-books/1") {
+            return {200, {{"content-type", "application/json"}},
+                    R"({"success":1,"books":[{"book":{"id":"505","hash":"h505","title":"Meditations","author":"Marcus Aurelius","extension":"epub"}}],"pagination":{"current":1,"total_pages":1}})",
+                    "", 0, 0.01};
+        }
+        if (path == "/eapi/user/profile") {
+            return {200, {{"content-type", "application/json"}},
+                    R"({"success":1,"user":{"downloads_today":3,"downloads_limit":10}})",
+                    "", 0, 0.01};
+        }
+        if (path == "/eapi/info/domains/singlelogin") {
+            return {200, {{"content-type", "application/json"}},
+                    R"({"success":1,"domains":[{"domain":"mirror1.test","contentAvailable":true},{"domain":"mirror2.test","isRedirector":true}]})",
+                    "", 0, 0.01};
+        }
+        if (path == "/eapi/book/101/h101/file") {
+            return {200, {{"content-type", "application/json"}},
+                    std::string(R"({"success":1,"file":{"downloadLink":")") + kBase +
+                        R"(/dl/redirect/101","extension":"txt","allowDownload":true}})",
+                    "", 0, 0.01};
+        }
+        if (path == "/dl/redirect/101") {
+            // Cross-host 302 redirect to CDN — session cookie MUST be stripped on follow-up hop.
+            return {302, {{"location", kCdnBase + "/dl/101"}}, "", "", 0, 0.01};
+        }
+        return {404, {{"content-type", "application/json"}}, R"({"error":"not found"})", "", 0, 0.01};
+    });
+
+    BooksApiClient api(transport);
+    api.set_base_url(kBase);
+    api.set_cache_ttl_sec(0);
+
+    // Health check, bot challenge detection, 307 + Set-Cookie WAF hop, HTTPS->HTTP downgrade refusal
+    CHECK(api.health_check(kBase).ok);
+
+    health_waf_307 = true;
+    CHECK(api.health_check(kBase).ok);
+    CHECK(last_waf_cookie.find("waf_token=ok123") != std::string::npos);
+    health_waf_307 = false;
+
+    health_downgrade = true;
+    auto dg = api.health_check(kBase);
+    CHECK(!dg.ok && dg.error.find("Refusing to follow redirect from https to http") != std::string::npos);
+    health_downgrade = false;
+
+    health_bot_challenge = true;
+    auto bhc = api.health_check(kBase);
+    CHECK(!bhc.ok && BooksApiClient::is_blocked_error(bhc.error));
+    health_bot_challenge = false;
+
+    // Discover domain picks working mirror
+    auto dr = api.discover_domain({{"mock.booksapi.test", true, false, true, 0}});
+    CHECK(dr.ok && dr.working_base_url == kBase);
+
+    // Login: primary rpc.php success
+    auto l1 = api.login("reader@example.com", "secret");
+    CHECK(l1.ok && l1.user_id == "4242" && l1.user_key == "key_abc" && l1.endpoint_used == "rpc.php");
+
+    // Login: rate-limit stops fallback (no hit on /eapi/user/login)
+    rpc_rate_limit = true;
+    int before_eapi = eapi_login_hits;
+    auto lr = api.login("reader@example.com", "secret");
+    CHECK(!lr.ok && BooksApiClient::is_rate_limited(lr.error));
+    CHECK(eapi_login_hits == before_eapi);
+    rpc_rate_limit = false;
+
+    // Login: rpc declined falls back to /eapi/user/login
+    rpc_decline = true;
+    auto l2 = api.login("reader@example.com", "secret");
+    CHECK(l2.ok && l2.user_id == "777" && l2.endpoint_used == "/eapi/user/login");
+    rpc_decline = false;
+
+    // Search sends source header, session cookie, omits extensions for articles
+    tome::net::SearchParams sp;
+    sp.query = "essay";
+    sp.languages = {"english"};
+    sp.extensions = {"EPUB"};
+    sp.content_type = "article";
+    auto sr = api.search(sp);
+    CHECK(sr.ok && sr.books.size() == 1 && sr.total_count == 1);
+    CHECK(last_search_source == BooksApiClient::kSourceHeader);
+    CHECK(last_search_cookie.find("remix_userid=777") != std::string::npos);
+    CHECK(last_search_body.find("content_type=article") != std::string::npos);
+    CHECK(last_search_body.find("extensions") == std::string::npos);
+
+    // Search 400 Access denied triggers automatic re-login and succeeds
+    search_deny_once = true;
+    auto sr2 = api.search(sp);
+    CHECK(sr2.ok && sr2.books.size() == 1);
+
+    // Filtered most-popular falls back to unfiltered on 429
+    search_429 = true;
+    auto mp = api.get_most_popular({"english"}, {"EPUB"}, 1);
+    CHECK(mp.ok && mp.filters_ignored && mp.books.size() == 1);
+    search_429 = false;
+
+    // Remaining endpoints
+    CHECK(api.get_recommended().ok);
+    CHECK(api.get_book_details("101", "h101").ok);
+    CHECK(api.get_similar_books("101", "h101").ok);
+    auto cm = api.get_book_comments("101");
+    CHECK(cm.ok && cm.comments.size() == 1 && cm.comments[0].author == "Bob");
+    CHECK(api.get_favorite_books(1).ok);
+    CHECK(api.get_downloaded_books(1).ok);
+    CHECK(api.favorite_book("101").ok);
+    CHECK(api.unfavorite_book("101").ok);
+    CHECK(api.delete_downloaded_book("101").ok);
+    auto bls = api.get_booklists();
+    CHECK(bls.ok && bls.booklists.size() == 1 && bls.booklists[0].id == 55);
+    auto blb = api.get_booklist_books(55, 1);
+    CHECK(blb.ok && blb.books.size() == 1 && blb.books[0].title == "Meditations");
+    auto q = api.get_download_quota();
+    CHECK(q.ok && q.quota.downloads_today == 3 && q.quota.downloads_limit == 10);
+    auto doms = api.fetch_dynamic_domains();
+    CHECK(doms.ok && doms.domains.size() == 2);
+
+    // Session cookie scoping helpers
+    CHECK(api.session_cookie_for(kBase + "/eapi/book/101").find("remix_userid=") != std::string::npos);
+    CHECK(api.session_cookie_for(kCdnBase + "/file.epub").empty());
+
+    // Download book across 302 cross-host redirect — verify cookie stripped & atomic rename
+    fs::path dl_dir = make_temp_dir("bapi_dl");
+    tome::net::ApiBook book;
+    book.id = "101";
+    book.hash = "h101";
+    book.title = "Public Domain Essay";
+    book.extension = "txt";
+
+    saw_cdn_request = false;
+    last_cdn_cookie = "SENTINEL";
+    auto ok_dl = api.download_book(book, dl_dir.string());
+    CHECK(ok_dl.ok && fs::exists(ok_dl.saved_path));
+    CHECK(!fs::exists(ok_dl.saved_path + ".downloading"));
+    CHECK(saw_cdn_request);
+    CHECK(last_cdn_cookie.empty());
+
+    // Existing file MUST survive HTML quota failure & empty body failure
+    dl_html_quota = true;
+    auto fail_html = api.download_book(book, dl_dir.string());
+    CHECK(!fail_html.ok && fail_html.limit_reached);
+    CHECK(fs::exists(ok_dl.saved_path));
+    dl_html_quota = false;
+
+    dl_empty = true;
+    auto fail_empty = api.download_book(book, dl_dir.string());
+    CHECK(!fail_empty.ok);
+    CHECK(fs::exists(ok_dl.saved_path));
+    dl_empty = false;
+
+    fs::remove_all(dl_dir);
+}
+
+void test_books_api_ui_and_online_view() {
+    fs::path dir = make_temp_dir("bapi_ui");
+    tome::hal::mock::MockDisplay disp(1264, 1680);
+    tome::hal::mock::MockInput input;
+    tome::hal::mock::MockFrontlight fl;
+    tome::hal::mock::MockPowerWifi wifi;
+    tome::hal::mock::MockBluetooth bt;
+    tome::ui::AppConfig cfg;
+    cfg.library_dir = (dir / "lib").string();
+    cfg.data_dir = (dir / "data").string();
+    fs::create_directories(cfg.library_dir);
+
+    tome::ui::App app(disp, input, fl, wifi, bt, cfg);
+    CHECK(app.init());
+
+    // Default embedded domains seeded in Settings -> Connectivity -> Books API -> Domains
+    CHECK(app.database().list_api_domains().size() >= 2);
+    app.set_view(tome::ui::AppView::Settings);
+    app.settings_view().open(tome::ui::SettingsTab::Connectivity);
+    app.settings_view().push_route(tome::ui::SettingsRoute::BooksApi, "Books API");
+    app.settings_view().push_route(tome::ui::SettingsRoute::BooksApiDomains, "API Domains");
+    app.render();
+
+    // Open Add Domain keyboard and save custom domain
+    CHECK(tap_settings_tag(app, input, "bapi_dom_add", 100));
+    CHECK(app.settings_view().keyboard_open());
+    for (const char* tag : {"kb_key_a", "kb_key_p", "kb_key_i", "kb_sym", "kb_key_.", "kb_sym",
+                            "kb_key_t", "kb_key_e", "kb_key_s", "kb_key_t", "kb_save"}) {
+        CHECK(tap_settings_tag(app, input, tag, 150));
+    }
+    CHECK(app.settings_view().state().books_api_base_url == "https://api.test");
+    bool persisted = false;
+    for (const auto& d : app.database().list_api_domains()) {
+        if (d.domain == "api.test") persisted = true;
+    }
+    CHECK(persisted);
+
+    // Inject mock transport for deterministic offline UI search + download & open into Reader
+    auto mock_tp = std::make_shared<MockHttpTransport>(
+        [](const tome::net::HttpRequest& req) -> tome::net::HttpResponse {
+            std::string path = tome::net::BooksApiClient::extract_path(req.url);
+            if (path == "/eapi/book/search") {
+                return {200, {{"content-type", "application/json"}},
+                        R"({"books":[{"id":"901","hash":"h901","title":"UI Mock Book","author":"Test Author","extension":"txt","description":"Opened straight from Online Library."}],"pagination":{"total_items":1}})",
+                        "", 0, 0.01};
+            }
+            if (path == "/eapi/book/901/h901/file") {
+                return {200, {{"content-type", "application/json"}},
+                        R"({"success":1,"file":{"downloadLink":"https://cdn.example.test/dl/901","extension":"txt","allowDownload":true}})",
+                        "", 0, 0.01};
+            }
+            if (path == "/dl/901") {
+                return {200, {{"content-type", "text/plain"}},
+                        "Hello from Online Library!\n\nSecond paragraph.", "", 0, 0.01};
+            }
+            return {404, {{"content-type", "application/json"}}, R"({"error":"not found"})", "", 0, 0.01};
+        });
+    app.books_api().set_transport(mock_tp);
+    app.books_api().set_base_url("https://api.test");
+    app.online_books_view().open(tome::ui::OnlineTab::Popular, false);
+    app.set_view(tome::ui::AppView::OnlineBooks);
+    app.online_books_view().run_search("mock");
+    CHECK(app.online_books_view().books().size() == 1);
+    app.render();
+
+    const auto* book_r = app.online_books_view().find_hit_tag("online_book_0");
+    CHECK(book_r != nullptr);
+    if (book_r) {
+        input.push_tap(book_r->x + book_r->w / 2, book_r->y + book_r->h / 2, 200, 40);
+        tome::hal::InputEvent ev;
+        while (input.poll_event(ev, 0)) app.handle_event(ev);
+    }
+    CHECK(app.online_books_view().sub_view() == tome::ui::OnlineSubView::BookDetail);
+    app.render();
+
+    const auto* dl_btn = app.online_books_view().find_hit_tag("detail_dl_open");
+    CHECK(dl_btn != nullptr);
+    if (dl_btn) {
+        input.push_tap(dl_btn->x + dl_btn->w / 2, dl_btn->y + dl_btn->h / 2, 300, 40);
+        tome::hal::InputEvent ev;
+        while (input.poll_event(ev, 0)) app.handle_event(ev);
+    }
+    CHECK(app.current_view() == tome::ui::AppView::Reader);
+
+    fs::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -2307,6 +2848,11 @@ int main() {
     run_test("mtk_bluedroid_dbus_parser", test_mtk_bluedroid_dbus_parser);
     run_test("bt_kmode_forget_and_ssh_password_only", test_bt_kmode_forget_and_ssh_password_only);
     run_test("koreader_one_off_sync", test_koreader_one_off_sync);
+    run_test("json_lite", test_json_lite);
+    run_test("embedded_domains_and_db", test_embedded_domains_and_db);
+    run_test("books_api_helpers", test_books_api_helpers);
+    run_test("books_api_e2e", test_books_api_e2e);
+    run_test("books_api_ui_and_online_view", test_books_api_ui_and_online_view);
 
     std::cout << "\nSummary: " << g_passed << " test groups passed, " << g_failed << " assertions failed.\n";
     return g_failed == 0 ? 0 : 1;

@@ -100,7 +100,12 @@ enum class IconKind {
     Sync,
     Terminal,
     Sliders,
-    Bookmark
+    Bookmark,
+    Search,
+    Book,
+    Download,
+    Star,
+    Globe
 };
 
 void draw_icon(render::Canvas& c, IconKind kind, const hal::Rect& box, uint32_t color,
@@ -171,6 +176,22 @@ void draw_pagination_bar(render::Canvas& c, render::FontManager& fonts, const Pa
                          int total_pages, int font_px,
                          std::function<void()> on_prev, std::function<void()> on_next,
                          const std::string& tag_prefix = "page");
+
+// Horizontal row of selectable filter chips/pills (Books/Articles, EPUB/PDF/TXT, sort order).
+void draw_chip_bar(render::Canvas& c, render::FontManager& fonts, const Palette& pal,
+                   HitRegistry& hits, const hal::Rect& r,
+                   const std::vector<std::string>& labels, int selected_idx,
+                   int font_px, std::function<void(int)> on_select,
+                   const std::string& tag_prefix = "chip");
+
+// Bordered e-ink status banner with left semantic accent bar and optional action button.
+void draw_status_banner(render::Canvas& c, render::FontManager& fonts, const Palette& pal,
+                        HitRegistry& hits, const hal::Rect& r,
+                        uint32_t accent_color, const std::string& title,
+                        const std::string& subtitle, float scale,
+                        const std::string& action_label = {},
+                        std::function<void()> on_action = {},
+                        const std::string& action_tag = {});
 
 // Reusable crisp on-screen keyboard modal for Wi-Fi passwords, URLs, hostnames, API keys.
 struct KeyboardState {

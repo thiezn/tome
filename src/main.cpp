@@ -116,7 +116,7 @@ int run_smoke_test(const std::string& lib_dir) {
         return 5;
     }
     app.render();
-    // Switch to Connectivity -> Book Sync API -> OPDS Catalogs
+    // Switch to Connectivity -> Books API (Page 2 -> OPDS Catalogs)
     auto tap_tag = [&](const std::string& tag, uint64_t ts) {
         app.render();
         const auto* r = app.settings_view().find_hit_tag(tag);
@@ -124,8 +124,9 @@ int run_smoke_test(const std::string& lib_dir) {
         tap(r->x + r->w / 2, r->y + r->h / 2, ts);
         return true;
     };
-    if (!tap_tag("tab_connectivity", 800) || !tap_tag("conn_sync", 900) || !tap_tag("sync_opds", 1000)) {
-        std::cerr << "[SMOKE FAIL] Settings -> Book Sync -> OPDS failed\n";
+    if (!tap_tag("tab_connectivity", 800) || !tap_tag("conn_books_api", 900) ||
+        !tap_tag("bapi_page_next", 950) || !tap_tag("bapi_opds", 1000)) {
+        std::cerr << "[SMOKE FAIL] Settings -> Books API -> OPDS failed\n";
         fs::remove_all(tmp_data, ec);
         return 6;
     }
@@ -339,11 +340,16 @@ int dump_screenshots(const std::string& out_dir_str) {
     app.render();
     display.save_ppm((out_dir / "12_settings_8bitdo.ppm").string());
 
-    // 13. Settings - Book Sync API Submenu
+    // 13. Settings - Books API Submenu
     app.settings_view().open(tome::ui::SettingsTab::Connectivity);
-    app.settings_view().push_route(tome::ui::SettingsRoute::BookSync, "Book Sync API");
+    app.settings_view().push_route(tome::ui::SettingsRoute::BooksApi, "Books API");
     app.render();
-    display.save_ppm((out_dir / "13_settings_book_sync.ppm").string());
+    display.save_ppm((out_dir / "13_settings_books_api.ppm").string());
+
+    // 13b. Settings - Books API Domains Manager
+    app.settings_view().push_route(tome::ui::SettingsRoute::BooksApiDomains, "API Domains");
+    app.render();
+    display.save_ppm((out_dir / "13b_settings_books_api_domains.ppm").string());
 
     // 14. Settings - SSH Daemon Submenu
     app.settings_view().open(tome::ui::SettingsTab::Connectivity);
@@ -382,6 +388,12 @@ int dump_screenshots(const std::string& out_dir_str) {
     app.set_view(tome::ui::AppView::Opds);
     app.render();
     display.save_ppm((out_dir / "20_opds.ppm").string());
+
+    // 20b. Online Books View
+    app.online_books_view().open(tome::ui::OnlineTab::Popular, false);
+    app.set_view(tome::ui::AppView::OnlineBooks);
+    app.render();
+    display.save_ppm((out_dir / "20b_online_books.ppm").string());
 
     // 21. USB Mass Storage View
     app.set_view(tome::ui::AppView::Usbms);

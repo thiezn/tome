@@ -29,7 +29,8 @@ enum class SettingsRoute {
     Wifi,
     Bluetooth,
     BluetoothController,
-    BookSync,
+    BooksApi,
+    BooksApiDomains,
     SshDaemon,
     NetworkAdvanced,
     Interface,
@@ -49,6 +50,11 @@ struct SettingsCallbacks {
     std::function<void()> on_exit_to_library;
     std::function<void()> on_dismiss;
     std::function<void()> on_open_opds;
+    std::function<void()> on_open_online_books;
+    std::function<void()> on_books_api_login;
+    std::function<void()> on_books_api_logout;
+    std::function<void()> on_books_api_test_connection;
+    std::function<void()> on_books_api_discover_domain;
     std::function<void(int delta)> on_step_brightness;
     std::function<void(int delta)> on_step_warmth;
     std::function<void(float pt)> on_set_font_size;
@@ -60,7 +66,6 @@ struct SettingsCallbacks {
     std::function<void()> on_toggle_wifi_quick;
     std::function<void()> on_toggle_bt_quick;
     std::function<void()> on_bt_device_connected;
-    std::function<void()> on_sync_now;
     std::function<void()> on_full_refresh;
     std::function<void()> on_toggle_usbms;
     std::function<void()> on_exit_to_nickel;
@@ -80,10 +85,14 @@ struct SettingsCallbacks {
 
 struct SettingsState {
     int wifi_idle_timeout_sec = 60;
-    std::string book_sync_url = "https://sync.example.com/api/v1";
-    std::string book_sync_token;
-    bool book_sync_auto = false;
-    std::string last_sync_status = "Never synced";
+    std::string books_api_base_url = "https://thieznbooksapi.sk";
+    std::string books_api_email;
+    std::string books_api_password;
+    std::string books_api_user_id;
+    std::string books_api_user_key;
+    std::string books_api_download_dir;
+    std::string books_api_status_text = "Not checked (offline)";
+    std::string books_api_quota_text;
 
     std::string net_hostname = "tome-kobo";
     bool net_static_ip_enabled = false;
@@ -156,7 +165,8 @@ private:
     void render_wifi_submenu(render::Canvas& c, const hal::Rect& body, float scale);
     void render_bluetooth_submenu(render::Canvas& c, const hal::Rect& body, float scale);
     void render_8bitdo_submenu(render::Canvas& c, const hal::Rect& body, float scale);
-    void render_book_sync_submenu(render::Canvas& c, const hal::Rect& body, float scale);
+    void render_books_api_submenu(render::Canvas& c, const hal::Rect& body, float scale);
+    void render_books_api_domains_submenu(render::Canvas& c, const hal::Rect& body, float scale);
     void render_ssh_submenu(render::Canvas& c, const hal::Rect& body, float scale);
     void render_network_advanced_submenu(render::Canvas& c, const hal::Rect& body, float scale);
     void render_interface_tab(render::Canvas& c, const hal::Rect& body, float scale);

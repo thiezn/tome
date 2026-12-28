@@ -2,6 +2,7 @@
 #include "library/koreader_sync.hpp"
 
 #include "doc/document.hpp"
+#include "embedded_domains.hpp"
 
 #include <sqlite3.h>
 
@@ -87,6 +88,7 @@ bool Database::open(const std::string& db_path) {
         return false;
     }
     seed_default_catalogs();
+    seed_default_api_domains();
     return true;
 }
 
@@ -161,6 +163,14 @@ bool Database::init_schema() {
             password TEXT NOT NULL DEFAULT ''
         );
 
+        CREATE TABLE IF NOT EXISTS books_api_domains (
+            domain TEXT PRIMARY KEY,
+            content_available INTEGER NOT NULL DEFAULT 1,
+            is_redirector INTEGER NOT NULL DEFAULT 0,
+            is_custom INTEGER NOT NULL DEFAULT 0,
+            blocked_until INTEGER NOT NULL DEFAULT 0
+        );
+
         CREATE TABLE IF NOT EXISTS saved_wifi (
             ssid TEXT PRIMARY KEY,
             psk TEXT NOT NULL DEFAULT '',
@@ -192,6 +202,28 @@ void Database::seed_default_catalogs() {
     if (!list_opds_catalogs().empty()) return;
     upsert_opds_catalog({0, "Standard Ebooks", "https://standardebooks.org/feeds/opds", "", ""});
     upsert_opds_catalog({0, "Project Gutenberg", "https://m.gutenberg.org/ebooks.opds/", "", ""});
+}
+
+void Database::seed_default_api_domains() {
+    if (!db_) return;
+    auto* db = static_cast<sqlite3*>(db_);
+    std::size_t count = 0;
+    const net::EmbeddedDomain* defaults = net::embedded_domains(count);
+    const char* sql = R"SQL(
+        INSERT OR IGNORE INTO books_api_domains(domain, content_available, is_redirector, is_custom, blocked_until)
+        VALUES(?, ?, ?, 0, 0);
+    )SQL";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return;
+    for (std::size_t i = 0; i < count; ++i) {
+        sqlite3_reset(st);
+        sqlite3_clear_bindings(st);
+        sqlite3_bind_text(st, 1, defaults[i].domain, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(st, 2, defaults[i].content_available ? 1 : 0);
+        sqlite3_bind_int(st, 3, defaults[i].is_redirector ? 1 : 0);
+        sqlite3_step(st);
+    }
+    sqlite3_finalize(st);
 }
 
 int64_t Database::upsert_book(const BookRecord& book) {
@@ -647,6 +679,86 @@ bool Database::delete_opds_catalog(int64_t id) {
     int rc = sqlite3_step(st);
     sqlite3_finalize(st);
     return rc == SQLITE_DONE;
+}
+
+bool Database::upsert_api_domain(const ApiDomainRecord& d) {
+    if (!db_ || d.domain.empty()) return false;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql = R"SQL(
+        INSERT INTO books_api_domains(domain, content_available, is_redirector, is_custom, blocked_until)
+        VALUES(?, ?, ?, ?, ?)
+        ON CONFLICT(domain) DO UPDATE SET
+            content_available=excluded.content_available,
+            is_redirector=excluded.is_redirector,
+            is_custom=excluded.is_custom,
+            blocked_until=excluded.blocked_until;
+    )SQL";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_text(st, 1, d.domain.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(st, 2, d.content_available ? 1 : 0);
+    sqlite3_bind_int(st, 3, d.is_redirector ? 1 : 0);
+    sqlite3_bind_int(st, 4, d.is_custom ? 1 : 0);
+    sqlite3_bind_int64(st, 5, d.blocked_until);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE;
+}
+
+std::vector<ApiDomainRecord> Database::list_api_domains() const {
+    std::vector<ApiDomainRecord> out;
+    if (!db_) return out;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql = R"SQL(
+        SELECT domain, content_available, is_redirector, is_custom, blocked_until
+        FROM books_api_domains
+        ORDER BY is_custom ASC, domain ASC;
+    )SQL";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return out;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        ApiDomainRecord r;
+        r.domain = col_text(st, 0);
+        r.content_available = sqlite3_column_int(st, 1) != 0;
+        r.is_redirector = sqlite3_column_int(st, 2) != 0;
+        r.is_custom = sqlite3_column_int(st, 3) != 0;
+        r.blocked_until = sqlite3_column_int64(st, 4);
+        out.push_back(std::move(r));
+    }
+    sqlite3_finalize(st);
+    return out;
+}
+
+bool Database::delete_api_domain(const std::string& domain) {
+    if (!db_ || domain.empty()) return false;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql = "DELETE FROM books_api_domains WHERE domain = ?;";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_text(st, 1, domain.c_str(), -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE;
+}
+
+bool Database::set_api_domain_blocked_until(const std::string& domain, int64_t blocked_until) {
+    if (!db_ || domain.empty()) return false;
+    auto* db = static_cast<sqlite3*>(db_);
+    const char* sql = "UPDATE books_api_domains SET blocked_until = ? WHERE domain = ?;";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_int64(st, 1, blocked_until);
+    sqlite3_bind_text(st, 2, domain.c_str(), -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE;
+}
+
+bool Database::reset_api_domains_to_defaults() {
+    if (!db_) return false;
+    if (!exec("DELETE FROM books_api_domains;")) return false;
+    seed_default_api_domains();
+    return true;
 }
 
 bool Database::save_wifi_network(const std::string& ssid, const std::string& psk) {

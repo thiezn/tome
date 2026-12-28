@@ -1,6 +1,8 @@
 #include "ui/settings_view.hpp"
+#include "net/books_api_client.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <cmath>
 #include <string>
@@ -345,7 +347,8 @@ void SettingsView::render_content(render::Canvas& c, const hal::Rect& body, floa
         case SettingsRoute::Wifi:                render_wifi_submenu(c, body, scale); break;
         case SettingsRoute::Bluetooth:           render_bluetooth_submenu(c, body, scale); break;
         case SettingsRoute::BluetoothController: render_8bitdo_submenu(c, body, scale); break;
-        case SettingsRoute::BookSync:            render_book_sync_submenu(c, body, scale); break;
+        case SettingsRoute::BooksApi:            render_books_api_submenu(c, body, scale); break;
+        case SettingsRoute::BooksApiDomains:     render_books_api_domains_submenu(c, body, scale); break;
         case SettingsRoute::SshDaemon:           render_ssh_submenu(c, body, scale); break;
         case SettingsRoute::NetworkAdvanced:     render_network_advanced_submenu(c, body, scale); break;
         case SettingsRoute::Interface:           render_interface_tab(c, body, scale); break;
@@ -568,13 +571,16 @@ void SettingsView::render_connectivity_tab(render::Canvas& c, const hal::Rect& b
          true, false, false, IconKind::Bluetooth, true, "conn_bt"},
         SettingsRoute::Bluetooth, "Bluetooth"
     });
+    bool signed_in = !state_.books_api_user_id.empty() && !state_.books_api_user_key.empty();
+    std::string active_host = net::BooksApiClient::extract_host(state_.books_api_base_url);
+    if (active_host.empty()) active_host = state_.books_api_base_url;
     items.push_back({
-        {"Book Sync API",
-         state_.last_sync_status,
-         state_.book_sync_token.empty() ? "No Token" : "Ready",
-         state_.book_sync_token.empty() ? pal_.warning : pal_.success,
-         true, false, false, IconKind::Sync, true, "conn_sync"},
-        SettingsRoute::BookSync, "Book Sync API"
+        {"Books API",
+         active_host.empty() ? "Configure server domain & account" : ("Server: " + active_host),
+         signed_in ? "Signed In" : "Not Signed In",
+         signed_in ? pal_.success : pal_.warning,
+         true, false, false, IconKind::Book, true, "conn_books_api"},
+        SettingsRoute::BooksApi, "Books API"
     });
     items.push_back({
         {"SSH Daemon",
@@ -1076,69 +1082,264 @@ void SettingsView::render_8bitdo_submenu(render::Canvas& c, const hal::Rect& bod
                         }, "bt8_page");
 }
 
-void SettingsView::render_book_sync_submenu(render::Canvas& c, const hal::Rect& body, float scale) {
+void SettingsView::render_books_api_submenu(render::Canvas& c, const hal::Rect& body, float scale) {
     const int pag_h = scaled_px(scale, 94);
     const int pad_x = scaled_px(scale, 36);
     const int inner_w = body.w - pad_x * 2;
-    const int card_h = scaled_px(scale, 114);
-    const int gap = scaled_px(scale, 16);
-    int y = body.y + scaled_px(scale, 24);
+    const int card_h = scaled_px(scale, 108);
+    const int ctrl_h = scaled_px(scale, 72);
+    const int gap = scaled_px(scale, 14);
+    const int total_pages = 2;
+    int page = std::clamp(current_page(), 0, total_pages - 1);
+    set_current_page(page);
 
-    draw_menu_card(c, fonts_, pal_, hits_, {body.x + pad_x, y, inner_w, card_h},
-                   {"Endpoint URL", state_.book_sync_url, "Edit", pal_.accent, false, false, false,
-                    IconKind::Connectivity, false, "sync_url"}, scale,
-                   [this]() {
-                       keyboard_.show("Book Sync API URL", state_.book_sync_url, false,
-                                      [this](const std::string& v) {
-                                          state_.book_sync_url = v;
-                                          notify_changed();
-                                      });
-                   });
-    y += card_h + gap;
+    bool signed_in = !state_.books_api_user_id.empty() && !state_.books_api_user_key.empty();
+    int y = body.y + scaled_px(scale, 20);
 
-    bool has_tok = !state_.book_sync_token.empty();
-    draw_menu_card(c, fonts_, pal_, hits_, {body.x + pad_x, y, inner_w, card_h},
-                   {"API Key / Token",
-                    has_tok ? "Stored locally on device" : "Tap to configure token",
-                    has_tok ? "Configured" : "Not Set",
-                    has_tok ? pal_.success : pal_.warning, false, false, false,
-                    IconKind::Lock, false, "sync_token"}, scale,
-                   [this]() {
-                       keyboard_.show("Book Sync API Token", state_.book_sync_token, true,
-                                      [this](const std::string& v) {
-                                          state_.book_sync_token = v;
-                                          notify_changed();
-                                      });
-                   });
-    y += card_h + gap;
+    if (page == 0) {
+        std::string dom_sub = state_.books_api_base_url.empty()
+                                  ? "Tap to select or add a domain"
+                                  : state_.books_api_base_url;
+        draw_menu_card(c, fonts_, pal_, hits_, {body.x + pad_x, y, inner_w, card_h},
+                       {"API Domain", dom_sub, "Manage", pal_.accent, true, false, false,
+                        IconKind::Globe, true, "bapi_domain"}, scale,
+                       [this]() {
+                           push_route(SettingsRoute::BooksApiDomains, "API Domains");
+                       });
+        y += card_h + gap;
 
-    int ctrl_h = scaled_px(scale, 76);
-    draw_toggle_pill(c, fonts_, pal_, hits_, {body.x + pad_x, y, inner_w, ctrl_h},
-                     state_.book_sync_auto ? "Auto-Sync on Open/Close: ON"
-                                           : "Auto-Sync on Open/Close: OFF",
-                     state_.book_sync_auto, scaled_px(scale, 25),
-                     [this]() {
-                         state_.book_sync_auto = !state_.book_sync_auto;
-                         notify_changed();
-                     }, "sync_auto");
-    y += ctrl_h + gap;
+        draw_menu_card(c, fonts_, pal_, hits_, {body.x + pad_x, y, inner_w, card_h},
+                       {"Account Email",
+                        state_.books_api_email.empty() ? "Tap to enter email" : state_.books_api_email,
+                        state_.books_api_email.empty() ? "Not Set" : "Edit",
+                        state_.books_api_email.empty() ? pal_.warning : pal_.accent,
+                        false, false, false, IconKind::Connectivity, false, "bapi_email"}, scale,
+                       [this]() {
+                           keyboard_.show("Books API Email", state_.books_api_email, false,
+                                          [this](const std::string& v) {
+                                              state_.books_api_email = v;
+                                              notify_changed();
+                                          });
+                       });
+        y += card_h + gap;
 
-    int half_w = (inner_w - gap) / 2;
-    draw_button(c, fonts_, pal_, hits_, {body.x + pad_x, y, half_w, ctrl_h},
-                "Sync Now", ButtonStyle::Accent, scaled_px(scale, 26),
-                [this]() {
-                    if (cbs_.on_busy_begin) cbs_.on_busy_begin("Syncing books...");
-                    state_.last_sync_status = "Synced just now";
-                    if (cbs_.on_sync_now) cbs_.on_sync_now();
-                    if (cbs_.on_busy_end) cbs_.on_busy_end();
-                    if (!cbs_.on_sync_now) toast("Sync triggered");
-                }, "sync_now");
-    draw_button(c, fonts_, pal_, hits_, {body.x + pad_x + half_w + gap, y, half_w, ctrl_h},
-                "OPDS Catalogs", ButtonStyle::Outline, scaled_px(scale, 26),
-                [this]() { if (cbs_.on_open_opds) cbs_.on_open_opds(); }, "sync_opds");
+        bool has_pw = !state_.books_api_password.empty();
+        draw_menu_card(c, fonts_, pal_, hits_, {body.x + pad_x, y, inner_w, card_h},
+                       {"Password",
+                        has_pw ? "Stored locally on device" : "Tap to enter password",
+                        has_pw ? "Configured" : "Not Set",
+                        has_pw ? pal_.success : pal_.warning,
+                        false, false, false, IconKind::Lock, false, "bapi_password"}, scale,
+                       [this]() {
+                           keyboard_.show("Books API Password", state_.books_api_password, true,
+                                          [this](const std::string& v) {
+                                              state_.books_api_password = v;
+                                              notify_changed();
+                                          });
+                       });
+        y += card_h + gap;
+
+        int third_w = (inner_w - gap * 2) / 3;
+        draw_button(c, fonts_, pal_, hits_, {body.x + pad_x, y, third_w, ctrl_h},
+                    signed_in ? "Sign Out" : "Sign In",
+                    signed_in ? ButtonStyle::Outline : ButtonStyle::Accent,
+                    scaled_px(scale, 23),
+                    [this, signed_in]() {
+                        if (signed_in) {
+                            if (cbs_.on_books_api_logout) {
+                                cbs_.on_books_api_logout();
+                            } else {
+                                state_.books_api_user_id.clear();
+                                state_.books_api_user_key.clear();
+                                state_.books_api_status_text = "Signed out";
+                                notify_changed();
+                            }
+                        } else {
+                            if (cbs_.on_books_api_login) cbs_.on_books_api_login();
+                            else toast("Sign-in handler unavailable");
+                        }
+                    }, "bapi_auth");
+        draw_button(c, fonts_, pal_, hits_, {body.x + pad_x + third_w + gap, y, third_w, ctrl_h},
+                    "Test", ButtonStyle::Outline, scaled_px(scale, 23),
+                    [this]() {
+                        if (cbs_.on_books_api_test_connection) cbs_.on_books_api_test_connection();
+                        else toast("Test unavailable");
+                    }, "bapi_test");
+        draw_button(c, fonts_, pal_, hits_,
+                    {body.x + pad_x + (third_w + gap) * 2, y, inner_w - (third_w + gap) * 2, ctrl_h},
+                    "Browse", ButtonStyle::Solid, scaled_px(scale, 23),
+                    [this]() {
+                        if (cbs_.on_open_online_books) cbs_.on_open_online_books();
+                    }, "bapi_browse");
+    } else {
+        int banner_h = scaled_px(scale, 108);
+        std::string status_title = signed_in
+                                       ? ("Signed in (ID: " + state_.books_api_user_id + ")")
+                                       : "Not signed in";
+        std::string status_sub = state_.books_api_status_text;
+        if (!state_.books_api_quota_text.empty()) {
+            status_sub += "  |  " + state_.books_api_quota_text;
+        }
+        draw_status_banner(c, fonts_, pal_, hits_, {body.x + pad_x, y, inner_w, banner_h},
+                           signed_in ? pal_.success : pal_.warning,
+                           status_title, status_sub, scale,
+                           "Check", [this]() {
+                               if (cbs_.on_books_api_test_connection) cbs_.on_books_api_test_connection();
+                           }, "bapi_check");
+        y += banner_h + gap;
+
+        draw_menu_card(c, fonts_, pal_, hits_, {body.x + pad_x, y, inner_w, card_h},
+                       {"Download Folder",
+                        state_.books_api_download_dir.empty() ? "Library/Downloads" : state_.books_api_download_dir,
+                        "Edit", pal_.accent, false, false, false,
+                        IconKind::Download, true, "bapi_dl_dir"}, scale,
+                       [this]() {
+                           keyboard_.show("Download Folder Path", state_.books_api_download_dir, false,
+                                          [this](const std::string& v) {
+                                              state_.books_api_download_dir = v;
+                                              notify_changed();
+                                          });
+                       });
+        y += card_h + gap;
+
+        int half_w = (inner_w - gap) / 2;
+        draw_button(c, fonts_, pal_, hits_, {body.x + pad_x, y, half_w, ctrl_h},
+                    "Online Library", ButtonStyle::Accent, scaled_px(scale, 24),
+                    [this]() {
+                        if (cbs_.on_open_online_books) cbs_.on_open_online_books();
+                    }, "bapi_open_online");
+        draw_button(c, fonts_, pal_, hits_, {body.x + pad_x + half_w + gap, y, inner_w - half_w - gap, ctrl_h},
+                    "OPDS Catalogs", ButtonStyle::Outline, scaled_px(scale, 24),
+                    [this]() {
+                        if (cbs_.on_open_opds) cbs_.on_open_opds();
+                    }, "bapi_opds");
+    }
 
     draw_pagination_bar(c, fonts_, pal_, hits_, {body.x, body.y + body.h - pag_h, body.w, pag_h},
-                        0, 1, scaled_px(scale, 25), []() {}, []() {}, "sync_page");
+                        page, total_pages, scaled_px(scale, 25),
+                        [this, page]() { set_current_page(page - 1); },
+                        [this, page]() { set_current_page(page + 1); }, "bapi_page");
+}
+
+void SettingsView::render_books_api_domains_submenu(render::Canvas& c, const hal::Rect& body, float scale) {
+    const int pag_h = scaled_px(scale, 94);
+    const int pad_x = scaled_px(scale, 36);
+    const int inner_w = body.w - pad_x * 2;
+    const int ctrl_h = scaled_px(scale, 66);
+    const int gap = scaled_px(scale, 12);
+    const int card_h = scaled_px(scale, 102);
+
+    int y = body.y + scaled_px(scale, 18);
+    int half_w = (inner_w - gap) / 2;
+
+    // Row 1: [+ Add Domain] [Auto-Discover]
+    draw_button(c, fonts_, pal_, hits_, {body.x + pad_x, y, half_w, ctrl_h},
+                "+ Add Domain", ButtonStyle::Accent, scaled_px(scale, 22),
+                [this]() {
+                    keyboard_.show("Add API Domain or URL", "", false,
+                                   [this](const std::string& raw) {
+                                       std::string norm = net::BooksApiClient::normalize_base_url(raw);
+                                       if (norm.empty()) return;
+                                       std::string store_dom = raw;
+                                       while (!store_dom.empty() && store_dom.back() == '/') store_dom.pop_back();
+                                       if (store_dom.find("://") != std::string::npos) {
+                                           store_dom = norm;
+                                       }
+                                       db_.upsert_api_domain({store_dom, true, false, true, 0});
+                                       state_.books_api_base_url = norm;
+                                       notify_changed();
+                                       toast("Added domain");
+                                   });
+                }, "bapi_dom_add");
+    draw_button(c, fonts_, pal_, hits_, {body.x + pad_x + half_w + gap, y, inner_w - half_w - gap, ctrl_h},
+                "Auto-Discover", ButtonStyle::Outline, scaled_px(scale, 22),
+                [this]() {
+                    if (cbs_.on_books_api_discover_domain) cbs_.on_books_api_discover_domain();
+                    else toast("Discovery unavailable");
+                }, "bapi_dom_discover");
+    y += ctrl_h + gap;
+
+    auto domains = db_.list_api_domains();
+    std::string active_norm = net::BooksApiClient::normalize_base_url(state_.books_api_base_url);
+    int64_t now_sec = static_cast<int64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+
+    bool active_is_custom = false;
+    std::string active_db_key;
+    for (const auto& d : domains) {
+        if (net::BooksApiClient::normalize_base_url(d.domain) == active_norm) {
+            active_is_custom = d.is_custom;
+            active_db_key = d.domain;
+            break;
+        }
+    }
+
+    // Row 2: [Remove Active] [Reset Defaults]
+    draw_button(c, fonts_, pal_, hits_, {body.x + pad_x, y, half_w, ctrl_h},
+                "Remove Custom",
+                active_is_custom ? ButtonStyle::Danger : ButtonStyle::Disabled,
+                scaled_px(scale, 22),
+                active_is_custom
+                    ? std::function<void()>([this, active_db_key]() {
+                          db_.delete_api_domain(active_db_key);
+                          auto rem = db_.list_api_domains();
+                          state_.books_api_base_url = rem.empty()
+                                                          ? ""
+                                                          : net::BooksApiClient::normalize_base_url(rem.front().domain);
+                          notify_changed();
+                          toast("Removed custom domain");
+                      })
+                    : std::function<void()>(),
+                "bapi_dom_remove");
+    draw_button(c, fonts_, pal_, hits_, {body.x + pad_x + half_w + gap, y, inner_w - half_w - gap, ctrl_h},
+                "Reset Defaults", ButtonStyle::Outline, scaled_px(scale, 22),
+                [this]() {
+                    db_.reset_api_domains_to_defaults();
+                    auto defs = db_.list_api_domains();
+                    if (!defs.empty()) {
+                        state_.books_api_base_url = net::BooksApiClient::normalize_base_url(defs.front().domain);
+                    }
+                    set_current_page(0);
+                    notify_changed();
+                    toast("Reset to embedded domains");
+                }, "bapi_dom_reset");
+    y += ctrl_h + gap;
+
+    int avail_h = (body.y + body.h - pag_h - scaled_px(scale, 12)) - y;
+    int per_page = std::max(1, avail_h / (card_h + gap));
+    int total_pages = std::max(1, (static_cast<int>(domains.size()) + per_page - 1) / per_page);
+    int page = std::clamp(current_page(), 0, total_pages - 1);
+    set_current_page(page);
+
+    int start = page * per_page;
+    int end = std::min(static_cast<int>(domains.size()), start + per_page);
+    for (int i = start; i < end; ++i) {
+        const auto& d = domains[static_cast<std::size_t>(i)];
+        std::string norm = net::BooksApiClient::normalize_base_url(d.domain);
+        bool is_active = (norm == active_norm);
+        bool is_blocked = (d.blocked_until > now_sec);
+        std::string badge = is_active ? "Active" : (is_blocked ? "Blocked" : (d.is_custom ? "Custom" : "Embedded"));
+        uint32_t bcol = is_active ? pal_.success : (is_blocked ? pal_.danger : (d.is_custom ? pal_.info : pal_.muted));
+        std::string sub = d.is_custom ? "User-configured domain" : "Embedded default domain";
+        if (d.is_redirector) sub += " (redirector)";
+        if (!d.content_available) sub += " (no content)";
+
+        draw_menu_card(c, fonts_, pal_, hits_, {body.x + pad_x, y, inner_w, card_h},
+                       {d.domain, sub, badge, bcol, false, is_active, false,
+                        IconKind::Globe, true, "bapi_dom_" + std::to_string(i)}, scale,
+                       [this, norm]() {
+                           state_.books_api_base_url = norm;
+                           notify_changed();
+                           toast("Selected " + norm);
+                       });
+        y += card_h + gap;
+    }
+
+    draw_pagination_bar(c, fonts_, pal_, hits_, {body.x, body.y + body.h - pag_h, body.w, pag_h},
+                        page, total_pages, scaled_px(scale, 25),
+                        [this, page]() { set_current_page(page - 1); },
+                        [this, page]() { set_current_page(page + 1); }, "bapi_dom_page");
 }
 
 void SettingsView::render_ssh_submenu(render::Canvas& c, const hal::Rect& body, float scale) {

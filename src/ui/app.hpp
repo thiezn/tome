@@ -11,9 +11,11 @@
 #include "hal/ssh_service.hpp"
 #include "layout/paginator.hpp"
 #include "library/database.hpp"
+#include "net/books_api_client.hpp"
 #include "net/opds_client.hpp"
 #include "render/font_manager.hpp"
 #include "ui/components.hpp"
+#include "ui/online_books_view.hpp"
 #include "ui/settings_view.hpp"
 
 #include <csignal>
@@ -27,6 +29,7 @@ enum class AppView {
     Reader,
     Library,
     Settings,
+    OnlineBooks,
     Opds,
     Toc,
     Usbms
@@ -89,6 +92,8 @@ public:
     render::FontManager& fonts() { return fonts_; }
     library::Database& database() { return db_; }
     SettingsView& settings_view() { return *settings_view_; }
+    OnlineBooksView& online_books_view() { return *online_books_view_; }
+    net::BooksApiClient& books_api() { return books_api_; }
     const HitRegistry& toc_hits() const { return toc_hits_; }
     hal::SshServiceHAL& ssh_service() { return *ssh_service_; }
 
@@ -130,9 +135,11 @@ private:
     void draw_reader_status_bar(render::Canvas& canvas);
     void render_library();
     void render_settings();
+    void render_online_books();
     void render_opds();
     void render_toc();
     void render_usbms();
+    void sync_books_api_from_settings();
     void draw_toast(render::Canvas& canvas);
     void draw_busy_bar(render::Canvas& canvas);
     void show_toast(const std::string& text);
@@ -154,8 +161,10 @@ private:
     std::unique_ptr<layout::Paginator> paginator_;
     layout::PageRenderCache page_cache_{3};
     library::Database db_;
+    net::BooksApiClient books_api_;
     net::OpdsClient opds_;
     std::unique_ptr<SettingsView> settings_view_;
+    std::unique_ptr<OnlineBooksView> online_books_view_;
     HitRegistry toc_hits_{};
 
     AppView view_ = AppView::Library;
@@ -166,6 +175,10 @@ private:
     int last_settings_page_ = -1;
     bool last_settings_keyboard_open_ = false;
     bool last_settings_overlay_ = false;
+    OnlineTab last_online_tab_ = OnlineTab::Popular;
+    OnlineSubView last_online_sub_view_ = OnlineSubView::List;
+    int last_online_page_ = -1;
+    bool last_online_keyboard_open_ = false;
     int last_toc_page_ = -1;
     std::size_t last_library_page_ = 0;
     std::size_t library_page_ = 0;

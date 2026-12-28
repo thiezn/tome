@@ -51,6 +51,14 @@ struct OpdsCatalogRecord {
     std::string password;
 };
 
+struct ApiDomainRecord {
+    std::string domain;
+    bool content_available = true;
+    bool is_redirector = false;
+    bool is_custom = false;
+    int64_t blocked_until = 0;
+};
+
 struct SavedWifiNetwork {
     std::string ssid;
     std::string psk;
@@ -114,6 +122,13 @@ public:
     std::vector<OpdsCatalogRecord> list_opds_catalogs() const;
     bool delete_opds_catalog(int64_t id);
 
+    // Custom Books REST API domains (seeded from embedded assets/domains.json)
+    bool upsert_api_domain(const ApiDomainRecord& domain);
+    std::vector<ApiDomainRecord> list_api_domains() const;
+    bool delete_api_domain(const std::string& domain);
+    bool set_api_domain_blocked_until(const std::string& domain, int64_t blocked_until);
+    bool reset_api_domains_to_defaults();
+
     // Remembered Wi-Fi networks
     bool save_wifi_network(const std::string& ssid, const std::string& psk);
     std::vector<SavedWifiNetwork> list_saved_wifi() const;
@@ -131,6 +146,7 @@ private:
     bool exec(const char* sql);
     bool init_schema();
     void seed_default_catalogs();
+    void seed_default_api_domains();
 
     void* db_ = nullptr;  // sqlite3*
 };
